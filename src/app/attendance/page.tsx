@@ -1,483 +1,1518 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { ArrowRight, ChevronDown, ChevronUp } from "lucide-react";
+import {
+  AlertTriangle,
+  ArrowRight,
+  Calculator,
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Coins,
+  CopyPlus,
+  History,
+  Info,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Save,
+  Wheat,
+} from "lucide-react";
+import { SchoolFormModal } from "@/components/SchoolFormModal";
+import { VendorFormModal } from "@/components/VendorFormModal";
+import { useLanguage } from "@/context/LanguageContext";
 import { useMdm } from "@/context/MdmContext";
 import {
   calculateInvoiceSummary,
-  calculateLinesFromAttendance,
+  calculateLinesFromWeekdayAttendance,
+  calculateRiceQtyKg,
+  distributeMonthlyAttendance,
+  formatBillingMonthLabel,
   formatInrCurrency,
+  getCurrentYearMonth,
+  getMonthPeriodLabel,
+  getMonthWeekdayCounts,
+  getWeekdayWeightsForMonth,
+  resolveItemRates,
+  solveAttendanceForBudget,
+  WEEKDAYS,
 } from "@/lib/billing-engine";
-import type { AttendanceLog, BillingCycle, Weekday } from "@/types/mdm";
+import {
+  formatItemTitle,
+  formatMonthLocalized,
+  getNextYearMonth,
+} from "@/lib/i18n";
+import type {
+  CalculationMode,
+  Invoice,
+  RateSource,
+  Weekday,
+  WeekdayDistributionMode,
+} from "@/types/mdm";
 
-const WEEKDAY_MENU_SHORT: Record<Weekday, string> = {
-  MON: "Dal • Veg",
-  TUE: "Soya • Potato",
-  WED: "Chana • Potato",
-  THU: "Dal • Veg",
-  FRI: "Chana • Egg",
-  SAT: "Veg • Potato",
+const WEEKDAY_NAMES: Record<Weekday, { en: string; hi: string }> = {
+  MON: { en: "Monday", hi: "सोमवार" },
+  TUE: { en: "Tuesday", hi: "मंगलवार" },
+  WED: { en: "Wednesday", hi: "बुधवार" },
+  THU: { en: "Thursday", hi: "गुरूवार" },
+  FRI: { en: "Friday", hi: "शुक्रवार" },
+  SAT: { en: "Saturday", hi: "शनिवार" },
 };
 
-const WEEKDAY_NAMES: Record<Weekday, string> = {
-  MON: "Monday",
-  TUE: "Tuesday",
-  WED: "Wednesday",
-  THU: "Thursday",
-  FRI: "Friday",
-  SAT: "Saturday",
+const BUDGET_PRESETS = [10000, 25000, 50000, 100000];
+
+const RATE_SOURCE_STYLE: Record<
+  RateSource,
+  { en: string; hi: string; className: string }
+> = {
+  CUSTOM_BILL: {
+    en: "Edited",
+    hi: "बदला हुआ",
+    className:
+      "bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300",
+  },
+  VENDOR_MONTH: {
+    en: "Vendor Month",
+    hi: "दुकान-माह",
+    className:
+      "bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300",
+  },
+  VENDOR_DEFAULT: {
+    en: "Vendor",
+    hi: "दुकान",
+    className:
+      "bg-sky-50 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300",
+  },
+  GLOBAL_MONTH: {
+    en: "Month",
+    hi: "मासिक",
+    className:
+      "bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300",
+  },
+  GLOBAL_DEFAULT: {
+    en: "Default",
+    hi: "सामान्य",
+    className: "bg-zinc-100 dark:bg-zinc-800 text-zinc-500 dark:text-zinc-400",
+  },
 };
 
-const WEEK_OPTIONS = [
-  {
-    id: "w1",
-    label: "Week 1 (01–05 Sep)",
-    start: "2026-09-01",
-    end: "2026-09-05",
-  },
-  {
-    id: "w2",
-    label: "Week 2 (07–12 Sep)",
-    start: "2026-09-07",
-    end: "2026-09-12",
-  },
-];
+function getTodayIsoDate(): string {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, "0");
+  const d = String(now.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
+
+function getMonthEndIsoDate(yearMonth: string): string {
+  const match = /^(\d{4})-(\d{2})$/.exec(yearMonth);
+  if (!match) return getTodayIsoDate();
+  const y = Number(match[1]);
+  const m = Number(match[2]);
+  const lastDay = new Date(y, m, 0).getDate();
+  return `${match[1]}-${match[2]}-${String(lastDay).padStart(2, "0")}`;
+}
+
+function formatShortItemLabel(name: string): string {
+  const cleaned = name.replace(/\s*\([^)]*\)\s*/g, " ").trim();
+  return cleaned
+    .toLowerCase()
+    .split(/\s+/)
+    .map((w) => (w ? w[0].toUpperCase() + w.slice(1) : ""))
+    .join(" ");
+}
 
 export default function AttendancePage() {
   const router = useRouter();
+  const { lang, t, tb } = useLanguage();
   const {
     schools,
+    schoolsLoading,
+    createSchool,
     vendors,
+    vendorsLoading,
+    createVendor,
     items,
+    itemsError,
+    rateOverrides,
+    ratesError,
     norms,
-    attendanceLogs,
-    updateAttendanceLog,
+    normsError,
+    monthlyAttendance,
+    attendanceError,
+    invoices,
+    refreshItemsAndRates,
+    refreshNorms,
+    refreshAttendance,
+    upsertMonthlyAttendance,
+    saveRateOverrides,
     createInvoice,
   } = useMdm();
 
   const [selectedSchoolId, setSelectedSchoolId] = useState(
-    schools[1]?.id ?? ""
+    schools[0]?.id ?? ""
   );
   const [selectedVendorId, setSelectedVendorId] = useState(
     vendors[0]?.id ?? ""
   );
-  const [billingCycle, setBillingCycle] = useState<BillingCycle>("MONTHLY");
-  const [selectedWeekId, setSelectedWeekId] = useState("w1");
-  const [mode, setMode] = useState<"daily" | "weekday">("daily");
+  const [yearMonth, setYearMonth] = useState(() => getCurrentYearMonth());
+  const [invoiceDate, setInvoiceDate] = useState(() => getTodayIsoDate());
+  const [calcMode, setCalcMode] =
+    useState<CalculationMode>("ATTENDANCE_TO_BILL");
+  const [distributionMode, setDistributionMode] =
+    useState<WeekdayDistributionMode>("CALENDAR");
+
+  // Case 1 inputs (Notebook monthly total per class group)
+  const [students1To5Input, setStudents1To5Input] = useState("");
+  const [students6To8Input, setStudents6To8Input] = useState("");
+  const [attendanceSaveStatus, setAttendanceSaveStatus] = useState<
+    "idle" | "saving" | "saved" | "error"
+  >("idle");
+  const [attendanceSaveError, setAttendanceSaveError] = useState<string | null>(
+    null
+  );
+  const attendanceSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
+    null
+  );
+  const skipNextAttendanceSyncRef = useRef(false);
+  const appliedFromInvoiceRef = useRef<string | null>(null);
+  const [copiedBannerText, setCopiedBannerText] = useState<string | null>(null);
+
+  // Case 2 inputs (Govt sanctioned budget -> zero-balance attendance distribution)
+  const [budgetInput, setBudgetInput] = useState("50000");
+  const [customShare15Pct, setCustomShare15Pct] = useState<number | null>(null);
+
+  // Shared options
+  const [includeRiceInBill, setIncludeRiceInBill] = useState(false);
+  const [showWeekdaySplit, setShowWeekdaySplit] = useState(false);
   const [showBreakup, setShowBreakup] = useState(false);
   const [customRates, setCustomRates] = useState<Record<string, number>>({});
+  const [savingBillRates, setSavingBillRates] = useState(false);
+  const [rateSaveNotice, setRateSaveNotice] = useState<string | null>(null);
+  const [creatingInvoice, setCreatingInvoice] = useState(false);
+  const [invoiceError, setInvoiceError] = useState<string | null>(null);
 
-  const [weekdayTotals, setWeekdayTotals] = useState<
-    Record<Weekday, { c15: number; c68: number }>
-  >({
-    MON: { c15: 249, c68: 172 },
-    TUE: { c15: 237, c68: 163 },
-    WED: { c15: 243, c68: 170 },
-    THU: { c15: 235, c68: 162 },
-    FRI: { c15: 259, c68: 178 },
-    SAT: { c15: 222, c68: 149 },
-  });
+  // Quick-add modals when user has no school/vendor yet
+  const [schoolModalOpen, setSchoolModalOpen] = useState(false);
+  const [vendorModalOpen, setVendorModalOpen] = useState(false);
 
+  // Sync URL query params (school, mode, month, fromInvoice)
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const schoolParam = params.get("school");
-    const cycleParam = params.get("cycle");
+    const modeParam = params.get("mode");
+    const monthParam = params.get("month");
+    const fromInvoiceParam = params.get("fromInvoice");
+
+    if (
+      fromInvoiceParam &&
+      appliedFromInvoiceRef.current !== fromInvoiceParam &&
+      invoices.length > 0
+    ) {
+      const src = invoices.find((inv) => inv.id === fromInvoiceParam);
+      if (src) {
+        appliedFromInvoiceRef.current = fromInvoiceParam;
+        if (schools.some((s) => s.id === src.buyer.id)) {
+          setSelectedSchoolId(src.buyer.id);
+        }
+        if (vendors.some((v) => v.id === src.vendor.id)) {
+          setSelectedVendorId(src.vendor.id);
+        }
+        const nextMonth = getNextYearMonth(src.yearMonth);
+        if (nextMonth) {
+          setYearMonth(nextMonth);
+        }
+        if (src.calculationMode) {
+          setCalcMode(src.calculationMode);
+        }
+        setIncludeRiceInBill(Boolean(src.includeRiceInBill));
+        if (
+          src.calculationMode === "BUDGET_TO_ATTENDANCE" &&
+          src.targetBudget !== undefined
+        ) {
+          setBudgetInput(String(src.targetBudget));
+        } else if (
+          src.totalStudents1To5 !== undefined ||
+          src.totalStudents6To8 !== undefined
+        ) {
+          skipNextAttendanceSyncRef.current = true;
+          setStudents1To5Input(String(src.totalStudents1To5 ?? 0));
+          setStudents6To8Input(String(src.totalStudents6To8 ?? 0));
+        }
+        setCopiedBannerText(
+          `#${src.slNo} (${src.billingMonth})`
+        );
+        return;
+      }
+    }
+
     if (schoolParam && schools.some((s) => s.id === schoolParam)) {
       setSelectedSchoolId(schoolParam);
+    } else if (
+      schools.length > 0 &&
+      !schools.some((s) => s.id === selectedSchoolId)
+    ) {
+      setSelectedSchoolId(schools[0].id);
+    } else if (schools.length === 0 && selectedSchoolId !== "") {
+      setSelectedSchoolId("");
     }
-    if (cycleParam === "WEEKLY" || cycleParam === "MONTHLY") {
-      setBillingCycle(cycleParam);
+
+    if (vendors.length > 0 && !vendors.some((v) => v.id === selectedVendorId)) {
+      setSelectedVendorId(vendors[0].id);
+    } else if (vendors.length === 0 && selectedVendorId !== "") {
+      setSelectedVendorId("");
     }
-  }, [schools]);
 
-  const selectedSchool =
-    schools.find((s) => s.id === selectedSchoolId) ?? schools[0];
-  const selectedVendor =
-    vendors.find((v) => v.id === selectedVendorId) ?? vendors[0];
-  const selectedWeek =
-    WEEK_OPTIONS.find((w) => w.id === selectedWeekId) ?? WEEK_OPTIONS[0];
+    if (modeParam === "budget") {
+      setCalcMode("BUDGET_TO_ATTENDANCE");
+    } else if (modeParam === "attendance") {
+      setCalcMode("ATTENDANCE_TO_BILL");
+    }
 
-  const visibleDailyLogs = useMemo(() => {
-    if (billingCycle === "MONTHLY") return attendanceLogs;
-    return attendanceLogs.filter(
-      (l) => l.date >= selectedWeek.start && l.date <= selectedWeek.end
+    if (monthParam && /^\d{4}-\d{2}$/.test(monthParam)) {
+      setYearMonth(monthParam);
+    }
+  }, [schools, selectedSchoolId, vendors, selectedVendorId, invoices]);
+
+  const selectedSchool = schools.find((s) => s.id === selectedSchoolId) ?? null;
+  const selectedVendor = vendors.find((v) => v.id === selectedVendorId) ?? null;
+
+  // Previous bills context for the selected school
+  const existingBillForMonth = useMemo(() => {
+    if (!selectedSchoolId) return null;
+    return (
+      invoices.find(
+        (inv) =>
+          inv.buyer.id === selectedSchoolId &&
+          inv.yearMonth === yearMonth &&
+          inv.status !== "CANCELLED"
+      ) ?? null
     );
-  }, [attendanceLogs, billingCycle, selectedWeek]);
+  }, [invoices, selectedSchoolId, yearMonth]);
 
-  const effectiveLogs: AttendanceLog[] = useMemo(() => {
-    if (mode === "daily") return visibleDailyLogs;
-    return (Object.keys(weekdayTotals) as Weekday[]).map((wd, idx) => ({
-      id: `wd-${wd}`,
-      schoolId: selectedSchoolId,
-      date: `2026-09-0${idx + 1}`,
-      weekday: wd,
-      students1To5: weekdayTotals[wd].c15,
-      students6To8: weekdayTotals[wd].c68,
-      isHoliday: false,
-    }));
-  }, [mode, visibleDailyLogs, weekdayTotals, selectedSchoolId]);
+  const latestSchoolBill = useMemo(() => {
+    if (!selectedSchoolId) return null;
+    return (
+      invoices.find(
+        (inv) =>
+          inv.buyer.id === selectedSchoolId && inv.status !== "CANCELLED"
+      ) ?? null
+    );
+  }, [invoices, selectedSchoolId]);
 
-  const computedLines = useMemo(
+  const monthWeekdayCounts = useMemo(
+    () => getMonthWeekdayCounts(yearMonth),
+    [yearMonth]
+  );
+
+  const totalOpenDays = useMemo(
+    () => WEEKDAYS.reduce((sum, wd) => sum + monthWeekdayCounts[wd], 0),
+    [monthWeekdayCounts]
+  );
+
+  const dayWeights = useMemo(
+    () => getWeekdayWeightsForMonth(yearMonth, distributionMode),
+    [yearMonth, distributionMode]
+  );
+
+  // Sync Case 1 inputs when school, month, or fetched attendance changes
+  useEffect(() => {
+    if (skipNextAttendanceSyncRef.current) {
+      skipNextAttendanceSyncRef.current = false;
+      return;
+    }
+
+    if (attendanceSaveTimerRef.current) {
+      clearTimeout(attendanceSaveTimerRef.current);
+      attendanceSaveTimerRef.current = null;
+    }
+    setAttendanceSaveStatus("idle");
+    setAttendanceSaveError(null);
+
+    if (!selectedSchoolId) {
+      setStudents1To5Input("");
+      setStudents6To8Input("");
+      return;
+    }
+    const saved = monthlyAttendance.find(
+      (r) => r.schoolId === selectedSchoolId && r.yearMonth === yearMonth
+    );
+    if (saved) {
+      setStudents1To5Input(String(saved.students1To5));
+      setStudents6To8Input(String(saved.students6To8));
+      return;
+    }
+    const school = schools.find((s) => s.id === selectedSchoolId);
+    if (school) {
+      const est15 = Math.round(school.enrolled1To5 * 0.85 * totalOpenDays);
+      const est68 = Math.round(school.enrolled6To8 * 0.85 * totalOpenDays);
+      setStudents1To5Input(String(est15));
+      setStudents6To8Input(String(est68));
+    }
+  }, [selectedSchoolId, yearMonth, schools, monthlyAttendance, totalOpenDays]);
+
+  useEffect(() => {
+    return () => {
+      if (attendanceSaveTimerRef.current) {
+        clearTimeout(attendanceSaveTimerRef.current);
+      }
+    };
+  }, []);
+
+  // Reset manual class ratio override when switching schools
+  useEffect(() => {
+    setCustomShare15Pct(null);
+  }, [selectedSchoolId]);
+
+  // Reset ephemeral per-bill rate tweaks when vendor or billing month changes
+  useEffect(() => {
+    setCustomRates({});
+    setRateSaveNotice(null);
+  }, [selectedVendorId, yearMonth]);
+
+  const resolvedRates = useMemo(
     () =>
-      calculateLinesFromAttendance(effectiveLogs, norms, items, customRates),
-    [effectiveLogs, norms, items, customRates]
+      resolveItemRates(items, rateOverrides, {
+        vendorId: selectedVendorId || null,
+        yearMonth,
+        customRates,
+      }),
+    [items, rateOverrides, selectedVendorId, yearMonth, customRates]
   );
 
-  const summary = useMemo(
-    () => calculateInvoiceSummary(computedLines),
-    [computedLines]
+  const customOverrideCount = Object.keys(customRates).length;
+  const activeCardOverrideCount = useMemo(
+    () =>
+      Object.values(resolvedRates.resolvedByItem).filter(
+        (r) => r.baseSource !== "GLOBAL_DEFAULT"
+      ).length,
+    [resolvedRates]
   );
 
-  const totalKgs = computedLines
+  const weekdayMenuSummary = useMemo(() => {
+    const itemById = new Map(items.map((item) => [item.id, item]));
+    const summary = {} as Record<Weekday, string>;
+    for (const wd of WEEKDAYS) {
+      const names = norms
+        .filter((r) => r.weekday === wd)
+        .map((r) => {
+          const item = itemById.get(r.itemId);
+          if (!item) return r.itemId;
+          return lang === "hi"
+            ? item.hindiName || formatShortItemLabel(item.name)
+            : formatShortItemLabel(item.name);
+        });
+      summary[wd] =
+        names.length > 0
+          ? names.join(" • ")
+          : t("Common daily staples", "रोज़ाना की सामान्य सामग्री");
+    }
+    return summary;
+  }, [norms, items, lang, t]);
+
+  const govtSuppliedItems = useMemo(
+    () => items.filter((item) => item.isGovtSupplied),
+    [items]
+  );
+  const primaryGovtItem = govtSuppliedItems[0] ?? null;
+  const riceTargetIds = useMemo(
+    () =>
+      govtSuppliedItems.length > 0
+        ? govtSuppliedItems.map((item) => item.id)
+        : ["i-rice"],
+    [govtSuppliedItems]
+  );
+  const riceNormRule = useMemo(
+    () =>
+      norms.find(
+        (r) => riceTargetIds.includes(r.itemId) && r.weekday === "ALL"
+      ) ?? norms.find((r) => riceTargetIds.includes(r.itemId)),
+    [norms, riceTargetIds]
+  );
+  const hasZeroRateGovtItem = useMemo(
+    () => riceTargetIds.some((id) => (resolvedRates.rateMap[id] ?? 0) === 0),
+    [riceTargetIds, resolvedRates.rateMap]
+  );
+
+  const itemById = useMemo(
+    () => new Map(items.map((item) => [item.id, item])),
+    [items]
+  );
+
+  const schoolDefaultShare15Pct = useMemo(() => {
+    if (!selectedSchool) return 59;
+    const total = selectedSchool.enrolled1To5 + selectedSchool.enrolled6To8;
+    if (total <= 0) return 100;
+    return Math.round((selectedSchool.enrolled1To5 / total) * 100);
+  }, [selectedSchool]);
+
+  const activeShare15Pct = customShare15Pct ?? schoolDefaultShare15Pct;
+
+  const case1Students1To5 = Math.max(
+    0,
+    Math.round(Number(students1To5Input) || 0)
+  );
+  const case1Students6To8 = Math.max(
+    0,
+    Math.round(Number(students6To8Input) || 0)
+  );
+
+  const case1WeekdaySplit = useMemo(
+    () =>
+      distributeMonthlyAttendance(
+        case1Students1To5,
+        case1Students6To8,
+        dayWeights
+      ),
+    [case1Students1To5, case1Students6To8, dayWeights]
+  );
+
+  const case1Lines = useMemo(
+    () =>
+      calculateLinesFromWeekdayAttendance(case1WeekdaySplit, norms, items, {
+        customRates: resolvedRates.rateMap,
+        includeGovtSupplied: includeRiceInBill,
+      }),
+    [case1WeekdaySplit, norms, items, resolvedRates.rateMap, includeRiceInBill]
+  );
+
+  const case1Summary = useMemo(
+    () => calculateInvoiceSummary(case1Lines),
+    [case1Lines]
+  );
+
+  const case1RiceQtyKg = useMemo(
+    () => calculateRiceQtyKg(case1WeekdaySplit, norms, riceTargetIds),
+    [case1WeekdaySplit, norms, riceTargetIds]
+  );
+
+  const targetBudget = Math.max(0, Number(budgetInput) || 0);
+
+  const case2Result = useMemo(
+    () =>
+      solveAttendanceForBudget({
+        targetAmount: targetBudget,
+        share1To5: activeShare15Pct / 100,
+        dayWeights,
+        norms,
+        items,
+        customRates: resolvedRates.rateMap,
+        includeGovtSupplied: includeRiceInBill,
+      }),
+    [
+      targetBudget,
+      activeShare15Pct,
+      dayWeights,
+      norms,
+      items,
+      resolvedRates.rateMap,
+      includeRiceInBill,
+    ]
+  );
+
+  const activeLines =
+    calcMode === "ATTENDANCE_TO_BILL" ? case1Lines : case2Result.lines;
+  const activeSummary =
+    calcMode === "ATTENDANCE_TO_BILL" ? case1Summary : case2Result.summary;
+  const activeWeekdaySplit =
+    calcMode === "ATTENDANCE_TO_BILL"
+      ? case1WeekdaySplit
+      : case2Result.weekdayCounts;
+  const activeStudents1To5 =
+    calcMode === "ATTENDANCE_TO_BILL"
+      ? case1Students1To5
+      : case2Result.total1To5;
+  const activeStudents6To8 =
+    calcMode === "ATTENDANCE_TO_BILL"
+      ? case1Students6To8
+      : case2Result.total6To8;
+  const activeRiceQtyKg =
+    calcMode === "ATTENDANCE_TO_BILL"
+      ? case1RiceQtyKg
+      : case2Result.riceQtyKg;
+
+  const totalKgs = activeLines
     .filter((l) => l.unit === "KGS")
     .reduce((sum, l) => sum + l.qty, 0);
 
-  function fillWithEnrolled85() {
-    const est15 = Math.round(selectedSchool.enrolled1To5 * 0.85);
-    const est68 = Math.round(selectedSchool.enrolled6To8 * 0.85);
-    for (const row of visibleDailyLogs) {
-      if (!row.isHoliday) {
-        updateAttendanceLog(row.id, {
-          students1To5: est15,
-          students6To8: est68,
-        });
-      }
+  async function persistAttendance(
+    schoolId: string,
+    targetYearMonth: string,
+    s15: number,
+    s68: number
+  ) {
+    setAttendanceSaveStatus("saving");
+    setAttendanceSaveError(null);
+    try {
+      await upsertMonthlyAttendance({
+        schoolId,
+        yearMonth: targetYearMonth,
+        students1To5: s15,
+        students6To8: s68,
+      });
+      setAttendanceSaveStatus("saved");
+    } catch (err) {
+      setAttendanceSaveStatus("error");
+      setAttendanceSaveError(
+        err instanceof Error
+          ? err.message
+          : t("Failed to save attendance.", "हाजिरी सेव नहीं हो सकी।")
+      );
     }
   }
 
-  function updateWeekdayCount(
-    wd: Weekday,
-    field: "c15" | "c68",
-    val: string
-  ) {
-    const num = Math.max(0, Number(val) || 0);
-    setWeekdayTotals((prev) => ({
-      ...prev,
-      [wd]: { ...prev[wd], [field]: num },
-    }));
+  function handleCase1InputChange(field: "1_5" | "6_8", raw: string) {
+    const sanitized = raw === "" ? "" : String(Math.max(0, Number(raw) || 0));
+    const next15 =
+      field === "1_5"
+        ? Math.max(0, Number(sanitized) || 0)
+        : case1Students1To5;
+    const next68 =
+      field === "6_8"
+        ? Math.max(0, Number(sanitized) || 0)
+        : case1Students6To8;
+
+    if (field === "1_5") setStudents1To5Input(sanitized);
+    else setStudents6To8Input(sanitized);
+
+    if (attendanceSaveTimerRef.current) {
+      clearTimeout(attendanceSaveTimerRef.current);
+      attendanceSaveTimerRef.current = null;
+    }
+
+    if (selectedSchoolId) {
+      setAttendanceSaveStatus("saving");
+      attendanceSaveTimerRef.current = setTimeout(() => {
+        void persistAttendance(selectedSchoolId, yearMonth, next15, next68);
+      }, 600);
+    }
   }
 
-  function handleGenerateInvoice() {
-    const periodLabel =
-      billingCycle === "MONTHLY"
-        ? "Monthly • 01–30 Sep 2026"
-        : `Weekly • ${selectedWeek.label}`;
-    const created = createInvoice({
-      vendorId: selectedVendor.id,
-      schoolId: selectedSchool.id,
-      billingCycle,
-      billingMonth: "September 2026",
-      periodLabel,
-      lines: computedLines,
-    });
-    router.push(`/invoices/${created.id}`);
+  async function fillWithEnrolled85() {
+    if (!selectedSchool) return;
+    if (attendanceSaveTimerRef.current) {
+      clearTimeout(attendanceSaveTimerRef.current);
+      attendanceSaveTimerRef.current = null;
+    }
+    const est15 = Math.round(selectedSchool.enrolled1To5 * 0.85 * totalOpenDays);
+    const est68 = Math.round(selectedSchool.enrolled6To8 * 0.85 * totalOpenDays);
+    setStudents1To5Input(String(est15));
+    setStudents6To8Input(String(est68));
+    await persistAttendance(selectedSchool.id, yearMonth, est15, est68);
   }
+
+  function applyPreviousBillData(prev: Invoice) {
+    if (vendors.some((v) => v.id === prev.vendor.id)) {
+      setSelectedVendorId(prev.vendor.id);
+    }
+    if (prev.calculationMode) {
+      setCalcMode(prev.calculationMode);
+    }
+    setIncludeRiceInBill(Boolean(prev.includeRiceInBill));
+    if (
+      prev.calculationMode === "BUDGET_TO_ATTENDANCE" &&
+      prev.targetBudget !== undefined
+    ) {
+      setBudgetInput(String(prev.targetBudget));
+    } else if (
+      prev.totalStudents1To5 !== undefined ||
+      prev.totalStudents6To8 !== undefined
+    ) {
+      setStudents1To5Input(String(prev.totalStudents1To5 ?? 0));
+      setStudents6To8Input(String(prev.totalStudents6To8 ?? 0));
+    }
+    setCopiedBannerText(`#${prev.slNo} (${prev.billingMonth})`);
+  }
+
+  async function handleGenerateInvoice(
+    targetStatus: "ISSUED" | "DRAFT" = "ISSUED"
+  ) {
+    if (!selectedSchool || !selectedVendor || creatingInvoice) return;
+    setInvoiceError(null);
+    setCreatingInvoice(true);
+    try {
+      if (attendanceSaveTimerRef.current) {
+        clearTimeout(attendanceSaveTimerRef.current);
+        attendanceSaveTimerRef.current = null;
+      }
+
+      if (calcMode === "ATTENDANCE_TO_BILL") {
+        await upsertMonthlyAttendance({
+          schoolId: selectedSchool.id,
+          yearMonth,
+          students1To5: case1Students1To5,
+          students6To8: case1Students6To8,
+        });
+      }
+
+      const billingMonth = formatBillingMonthLabel(yearMonth);
+      const periodLabel = getMonthPeriodLabel(yearMonth);
+
+      const created = await createInvoice({
+        vendorId: selectedVendor.id,
+        schoolId: selectedSchool.id,
+        yearMonth,
+        invoiceDate,
+        billingMonth,
+        periodLabel,
+        status: targetStatus,
+        lines: activeLines,
+        calculationMode: calcMode,
+        targetBudget:
+          calcMode === "BUDGET_TO_ATTENDANCE" ? targetBudget : undefined,
+        remainingBalance:
+          calcMode === "BUDGET_TO_ATTENDANCE"
+            ? case2Result.remainingBalance
+            : undefined,
+        totalStudents1To5: activeStudents1To5,
+        totalStudents6To8: activeStudents6To8,
+        riceQtyKg: activeRiceQtyKg,
+        includeRiceInBill,
+        weekdaySplit: activeWeekdaySplit,
+      });
+      router.push(`/invoices/${created.id}`);
+    } catch (err) {
+      setInvoiceError(
+        err instanceof Error
+          ? err.message
+          : t("Failed to save bill.", "बिल सेव नहीं हो सका।")
+      );
+      setCreatingInvoice(false);
+    }
+  }
+
+  async function handleSaveBillRatesToCard() {
+    const entries = Object.entries(customRates);
+    if (entries.length === 0) return;
+    setSavingBillRates(true);
+    setRateSaveNotice(null);
+    try {
+      await saveRateOverrides({
+        vendorId: selectedVendorId || null,
+        yearMonth,
+        rates: entries.map(([itemId, rate]) => ({ itemId, rate })),
+      });
+      setCustomRates({});
+      setRateSaveNotice(
+        selectedVendor
+          ? t(
+              `Saved ${entries.length} price${
+                entries.length === 1 ? "" : "s"
+              } for ${selectedVendor.name}`,
+              `${selectedVendor.name} के लिए ${entries.length} दाम सेव किए गए`
+            )
+          : t(
+              `Saved ${entries.length} price${entries.length === 1 ? "" : "s"}`,
+              `${entries.length} दाम सेव किए गए`
+            )
+      );
+    } finally {
+      setSavingBillRates(false);
+    }
+  }
+
+  const syncIssue = itemsError || normsError || ratesError || attendanceError;
+  const localizedMonthLabel = formatMonthLocalized(
+    yearMonth,
+    formatBillingMonthLabel(yearMonth),
+    lang
+  );
 
   return (
     <div className="space-y-4">
-      {/* Page Title & Billing Cycle Segmented Control */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <div>
-          <h1 className="text-xl font-bold tracking-tight text-zinc-950 dark:text-zinc-50">
-            New GST Bill
-          </h1>
-          <p className="text-xs text-zinc-500 dark:text-zinc-400">
-            Enter student counts in the register below to calculate KGs &amp;
-            tax.
-          </p>
-        </div>
-
-        <div className="inline-flex bg-zinc-200/70 dark:bg-zinc-900 p-1 rounded-xl border border-zinc-200/60 dark:border-zinc-800 self-start">
-          <button
-            type="button"
-            onClick={() => setBillingCycle("MONTHLY")}
-            className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer ${
-              billingCycle === "MONTHLY"
-                ? "bg-white dark:bg-zinc-800 text-zinc-950 dark:text-zinc-50 shadow-xs"
-                : "text-zinc-600 dark:text-zinc-400"
-            }`}
-          >
-            Monthly (Preferred)
-          </button>
-          <button
-            type="button"
-            onClick={() => setBillingCycle("WEEKLY")}
-            className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer ${
-              billingCycle === "WEEKLY"
-                ? "bg-white dark:bg-zinc-800 text-zinc-950 dark:text-zinc-50 shadow-xs"
-                : "text-zinc-600 dark:text-zinc-400"
-            }`}
-          >
-            Weekly
-          </button>
-        </div>
+      {/* Header */}
+      <div>
+        <h1 className="text-xl font-bold tracking-tight text-zinc-950 dark:text-zinc-50">
+          {tb("New Monthly Bill", "नया मासिक बिल")}
+        </h1>
+        <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
+          {t(
+            "Follow 3 quick steps below to generate and download your English A4 bill.",
+            "नीचे दिए 3 आसान चरण पूरे करें और अपना अंग्रेज़ी A4 बिल PDF डाउनलोड करें।"
+          )}
+        </p>
       </div>
 
-      {/* School, Vendor & Optional Week Selectors */}
-      <div className="bg-white dark:bg-zinc-900 rounded-2xl border border-zinc-200/90 dark:border-zinc-800 p-3.5 grid grid-cols-1 sm:grid-cols-2 gap-3 shadow-[0_1px_2px_rgba(0,0,0,0.03)]">
-        <div>
-          <label className="block text-[11px] font-medium text-zinc-500 dark:text-zinc-400 mb-1">
-            Bill To (School / KMS)
-          </label>
-          <select
-            value={selectedSchoolId}
-            onChange={(e) => setSelectedSchoolId(e.target.value)}
-            className="w-full rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-3 py-2 text-sm font-semibold text-zinc-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-emerald-500/40"
+      {copiedBannerText && (
+        <div className="rounded-2xl border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/70 dark:bg-emerald-950/30 px-4 py-2.5 flex items-center justify-between gap-2 text-xs text-emerald-900 dark:text-emerald-200">
+          <div className="flex items-center gap-2">
+            <CopyPlus className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+            <span>
+              {t(
+                `Loaded values from previous Bill ${copiedBannerText}. Review and click Create Bill.`,
+                `पिछले बिल ${copiedBannerText} से विवरण कॉपी किया गया। जांच कर बिल बनाएं।`
+              )}
+            </span>
+          </div>
+        </div>
+      )}
+
+      {syncIssue && (
+        <div className="rounded-2xl border border-amber-300/80 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start gap-2.5 text-xs text-amber-900 dark:text-amber-200">
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+            <div>
+              <div className="font-semibold">
+                {tb("Connection warning", "कनेक्शन चेतावनी")}
+              </div>
+              <p className="text-amber-800 dark:text-amber-300">{syncIssue}</p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              void refreshItemsAndRates();
+              void refreshNorms();
+              void refreshAttendance();
+            }}
+            className="inline-flex items-center gap-1.5 text-xs font-semibold px-3 py-1.5 rounded-xl bg-amber-100 dark:bg-amber-900/60 text-amber-900 dark:text-amber-100 hover:bg-amber-200 dark:hover:bg-amber-800/70 transition self-start sm:self-center shrink-0 cursor-pointer"
           >
-            {schools.map((school) => (
-              <option key={school.id} value={school.id}>
-                {school.name} ({school.blockName})
-              </option>
-            ))}
-          </select>
+            <RefreshCw className="w-3.5 h-3.5" />
+            {t("Retry", "पुनः प्रयास करें")}
+          </button>
+        </div>
+      )}
+
+      {/* Step 1: School, Supplier & Month */}
+      <section className="bg-white dark:bg-zinc-900 rounded-2xl border border-zinc-200/90 dark:border-zinc-800 p-4 space-y-3 shadow-[0_1px_2px_rgba(0,0,0,0.03)]">
+        <div className="flex items-center gap-2">
+          <span className="w-5 h-5 rounded-full bg-emerald-600 text-white text-[11px] font-bold flex items-center justify-center shrink-0">
+            1
+          </span>
+          <h2 className="text-sm font-bold text-zinc-950 dark:text-zinc-50">
+            {tb("Pick School, Shop & Month", "विद्यालय, दुकान और महीना चुनें")}
+          </h2>
         </div>
 
-        <div>
-          <label className="block text-[11px] font-medium text-zinc-500 dark:text-zinc-400 mb-1">
-            Supplier (Vendor)
-          </label>
-          <select
-            value={selectedVendorId}
-            onChange={(e) => setSelectedVendorId(e.target.value)}
-            className="w-full rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-3 py-2 text-sm font-semibold text-zinc-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-emerald-500/40"
-          >
-            {vendors.map((vendor) => (
-              <option key={vendor.id} value={vendor.id}>
-                {vendor.name}
-              </option>
-            ))}
-          </select>
-        </div>
-
-        {billingCycle === "WEEKLY" && mode === "daily" && (
-          <div className="sm:col-span-2">
-            <label className="block text-[11px] font-medium text-zinc-500 dark:text-zinc-400 mb-1">
-              Week Period
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+          <div>
+            <label className="block text-xs font-medium text-zinc-500 dark:text-zinc-400 mb-1">
+              {t("School", "विद्यालय")}
             </label>
-            <select
-              value={selectedWeekId}
-              onChange={(e) => setSelectedWeekId(e.target.value)}
-              className="w-full rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-3 py-2 text-sm font-semibold text-zinc-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-emerald-500/40"
-            >
-              {WEEK_OPTIONS.map((w) => (
-                <option key={w.id} value={w.id}>
-                  {w.label}
-                </option>
-              ))}
-            </select>
-          </div>
-        )}
-      </div>
-
-      {/* Compact Attendance Register Table */}
-      <section className="bg-white dark:bg-zinc-900 rounded-2xl border border-zinc-200/90 dark:border-zinc-800 overflow-hidden shadow-[0_1px_2px_rgba(0,0,0,0.03)]">
-        <div className="px-4 py-3 border-b border-zinc-100 dark:border-zinc-800 flex flex-wrap items-center justify-between gap-2">
-          <div className="inline-flex bg-zinc-100 dark:bg-zinc-800 p-0.5 rounded-lg text-xs">
-            <button
-              type="button"
-              onClick={() => setMode("daily")}
-              className={`px-2.5 py-1 rounded-md font-semibold transition cursor-pointer ${
-                mode === "daily"
-                  ? "bg-white dark:bg-zinc-900 text-zinc-950 dark:text-zinc-50 shadow-xs"
-                  : "text-zinc-500 dark:text-zinc-400"
-              }`}
-            >
-              Daily Register
-            </button>
-            <button
-              type="button"
-              onClick={() => setMode("weekday")}
-              className={`px-2.5 py-1 rounded-md font-semibold transition cursor-pointer ${
-                mode === "weekday"
-                  ? "bg-white dark:bg-zinc-900 text-zinc-950 dark:text-zinc-50 shadow-xs"
-                  : "text-zinc-500 dark:text-zinc-400"
-              }`}
-            >
-              Weekday Totals
-            </button>
+            {schools.length > 0 ? (
+              <select
+                value={selectedSchoolId}
+                onChange={(e) => setSelectedSchoolId(e.target.value)}
+                className="w-full rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-3 py-2.5 text-sm font-semibold text-zinc-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-emerald-500/40"
+              >
+                {schools.map((school) => (
+                  <option key={school.id} value={school.id}>
+                    {school.name}
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <button
+                type="button"
+                disabled={schoolsLoading}
+                onClick={() => setSchoolModalOpen(true)}
+                className="w-full rounded-xl border border-dashed border-emerald-400 dark:border-emerald-700 bg-emerald-50/70 dark:bg-emerald-950/30 px-3 py-2.5 text-xs font-semibold text-emerald-700 dark:text-emerald-300 flex items-center justify-center gap-1.5 hover:bg-emerald-100/70 dark:hover:bg-emerald-900/40 transition cursor-pointer disabled:opacity-50"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                {schoolsLoading
+                  ? t("Loading...", "लोड हो रहा है...")
+                  : t("Add Your School", "विद्यालय जोड़ें")}
+              </button>
+            )}
           </div>
 
-          {mode === "daily" && (
-            <button
-              type="button"
-              onClick={fillWithEnrolled85}
-              className="text-xs font-semibold text-emerald-700 dark:text-emerald-400 hover:underline cursor-pointer"
-            >
-              Auto-fill 85% ({Math.round(selectedSchool.enrolled1To5 * 0.85)} /{" "}
-              {Math.round(selectedSchool.enrolled6To8 * 0.85)})
-            </button>
-          )}
+          <div>
+            <label className="block text-xs font-medium text-zinc-500 dark:text-zinc-400 mb-1">
+              {t("Ration Supplier", "राशन दुकान")}
+            </label>
+            {vendors.length > 0 ? (
+              <select
+                value={selectedVendorId}
+                onChange={(e) => setSelectedVendorId(e.target.value)}
+                className="w-full rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-3 py-2.5 text-sm font-semibold text-zinc-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-emerald-500/40"
+              >
+                {vendors.map((vendor) => (
+                  <option key={vendor.id} value={vendor.id}>
+                    {vendor.name}
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <button
+                type="button"
+                disabled={vendorsLoading}
+                onClick={() => setVendorModalOpen(true)}
+                className="w-full rounded-xl border border-dashed border-zinc-400 dark:border-zinc-600 bg-zinc-50 dark:bg-zinc-950 px-3 py-2.5 text-xs font-semibold text-zinc-800 dark:text-zinc-200 flex items-center justify-center gap-1.5 hover:bg-zinc-100 dark:hover:bg-zinc-900 transition cursor-pointer disabled:opacity-50"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                {vendorsLoading
+                  ? t("Loading...", "लोड हो रहा है...")
+                  : t("Add Supplier", "दुकान जोड़ें")}
+              </button>
+            )}
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-zinc-500 dark:text-zinc-400 mb-1">
+              {t("Billing Month", "बिल का महीना")} ({totalOpenDays}{" "}
+              {t("school days", "कार्य दिवस")})
+            </label>
+            <input
+              type="month"
+              value={yearMonth}
+              onChange={(e) => {
+                if (e.target.value) setYearMonth(e.target.value);
+              }}
+              className="w-full rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-3 py-2.5 text-sm font-semibold text-zinc-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-emerald-500/40"
+            />
+          </div>
+
+          <div>
+            <div className="flex items-center justify-between gap-2 mb-1">
+              <label className="block text-xs font-medium text-zinc-500 dark:text-zinc-400">
+                {t("Bill Date", "बिल की तारीख")}
+              </label>
+              {yearMonth !== getCurrentYearMonth() && (
+                <button
+                  type="button"
+                  onClick={() => setInvoiceDate(getMonthEndIsoDate(yearMonth))}
+                  className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-400 hover:underline cursor-pointer"
+                >
+                  {t("Month end", "महीने की अंतिम तिथि")}
+                </button>
+              )}
+            </div>
+            <input
+              type="date"
+              value={invoiceDate}
+              onChange={(e) => {
+                if (e.target.value) setInvoiceDate(e.target.value);
+              }}
+              className="w-full rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-3 py-2.5 text-sm font-semibold text-zinc-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-emerald-500/40"
+            />
+          </div>
         </div>
 
-        <div className="overflow-x-auto">
-          {mode === "daily" ? (
-            <table className="w-full text-left border-collapse">
-              <thead>
-                <tr className="bg-zinc-50 dark:bg-zinc-900/60 border-b border-zinc-200 dark:border-zinc-800 text-[11px] font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
-                  <th className="py-2.5 pl-4 pr-2">Date &amp; Menu</th>
-                  <th className="py-2.5 px-2 text-center">Class 1–5</th>
-                  <th className="py-2.5 px-2 text-center">Class 6–8</th>
-                  <th className="py-2.5 pl-2 pr-4 text-right">Status</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800/80 text-sm">
-                {visibleDailyLogs.map((row) => (
-                  <tr
-                    key={row.id}
-                    className={
-                      row.isHoliday
-                        ? "bg-zinc-50/70 dark:bg-zinc-950/40 opacity-55"
-                        : "hover:bg-zinc-50/60 dark:hover:bg-zinc-800/30"
-                    }
-                  >
-                    <td className="py-2 pl-4 pr-2">
-                      <div className="flex items-center gap-1.5">
-                        <span className="font-semibold text-zinc-900 dark:text-zinc-100 font-mono-num text-xs sm:text-sm">
-                          {row.date.slice(5)}
-                        </span>
-                        <span className="text-[11px] font-semibold text-zinc-500 dark:text-zinc-400">
-                          {row.weekday}
-                        </span>
-                      </div>
-                      <div className="text-[11px] text-zinc-400 dark:text-zinc-500 truncate max-w-[130px] sm:max-w-none">
-                        {WEEKDAY_MENU_SHORT[row.weekday]}
-                      </div>
-                    </td>
+        {/* Contextual Previous Bill Notice */}
+        {existingBillForMonth ? (
+          <div className="rounded-xl border border-sky-200 dark:border-sky-900/60 bg-sky-50/80 dark:bg-sky-950/30 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex items-center gap-2 text-sky-900 dark:text-sky-200">
+              <Info className="w-4 h-4 text-sky-600 dark:text-sky-400 shrink-0" />
+              <span>
+                {t(
+                  `A bill (#${existingBillForMonth.slNo} • ₹${formatInrCurrency(
+                    existingBillForMonth.grandTotal
+                  )}) already exists for ${localizedMonthLabel}.`,
+                  `${localizedMonthLabel} के लिए बिल (#${existingBillForMonth.slNo} • ₹${formatInrCurrency(
+                    existingBillForMonth.grandTotal
+                  )}) पहले से बना हुआ है।`
+                )}
+              </span>
+            </div>
+            <Link
+              href={`/invoices/${existingBillForMonth.id}`}
+              className="font-semibold text-sky-700 dark:text-sky-300 hover:underline shrink-0"
+            >
+              {t("View Existing Bill →", "मौजूदा बिल देखें →")}
+            </Link>
+          </div>
+        ) : latestSchoolBill ? (
+          <div className="rounded-xl border border-zinc-200/80 dark:border-zinc-800 bg-zinc-50/80 dark:bg-zinc-950/50 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex items-center gap-2 text-zinc-600 dark:text-zinc-300">
+              <History className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+              <span>
+                {t("Last bill:", "पिछला बिल:")}{" "}
+                <strong className="text-zinc-900 dark:text-zinc-100">
+                  {formatMonthLocalized(
+                    latestSchoolBill.yearMonth,
+                    latestSchoolBill.billingMonth,
+                    lang
+                  )}
+                </strong>{" "}
+                (₹{formatInrCurrency(latestSchoolBill.grandTotal)})
+              </span>
+            </div>
+            <div className="flex items-center gap-3 shrink-0">
+              <button
+                type="button"
+                onClick={() => applyPreviousBillData(latestSchoolBill)}
+                className="inline-flex items-center gap-1 font-semibold text-emerald-700 dark:text-emerald-400 hover:underline cursor-pointer"
+              >
+                <CopyPlus className="w-3.5 h-3.5" />
+                {t("Copy last month's values", "पिछले महीने का डेटा भरें")}
+              </button>
+              <Link
+                href={`/invoices?school=${selectedSchoolId}`}
+                className="font-medium text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-200"
+              >
+                {t("History →", "सभी बिल →")}
+              </Link>
+            </div>
+          </div>
+        ) : null}
+      </section>
 
-                    <td className="py-2 px-1.5 text-center">
-                      <input
-                        type="number"
-                        inputMode="numeric"
-                        min={0}
-                        disabled={row.isHoliday}
-                        value={row.students1To5}
-                        onChange={(e) =>
-                          updateAttendanceLog(row.id, {
-                            students1To5: Math.max(
-                              0,
-                              Number(e.target.value) || 0
-                            ),
-                          })
-                        }
-                        aria-label={`Class 1-5 students on ${row.date}`}
-                        className="w-16 sm:w-20 text-center rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50/70 dark:bg-zinc-950 px-2 py-1.5 text-sm font-semibold text-zinc-950 dark:text-zinc-50 font-mono-num focus:bg-white dark:focus:bg-zinc-900 focus:outline-none focus:ring-2 focus:ring-emerald-500/40 disabled:opacity-40"
-                      />
-                    </td>
+      {/* Step 2: Plain-Language Mode Cards */}
+      <section className="space-y-2">
+        <div className="flex items-center gap-2 px-1">
+          <span className="w-5 h-5 rounded-full bg-emerald-600 text-white text-[11px] font-bold flex items-center justify-center shrink-0">
+            2
+          </span>
+          <h2 className="text-sm font-bold text-zinc-950 dark:text-zinc-50">
+            {tb("How Do You Want to Calculate?", "बिल कैसे बनाना चाहते हैं?")}
+          </h2>
+        </div>
 
-                    <td className="py-2 px-1.5 text-center">
-                      <input
-                        type="number"
-                        inputMode="numeric"
-                        min={0}
-                        disabled={row.isHoliday}
-                        value={row.students6To8}
-                        onChange={(e) =>
-                          updateAttendanceLog(row.id, {
-                            students6To8: Math.max(
-                              0,
-                              Number(e.target.value) || 0
-                            ),
-                          })
-                        }
-                        aria-label={`Class 6-8 students on ${row.date}`}
-                        className="w-16 sm:w-20 text-center rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50/70 dark:bg-zinc-950 px-2 py-1.5 text-sm font-semibold text-zinc-950 dark:text-zinc-50 font-mono-num focus:bg-white dark:focus:bg-zinc-900 focus:outline-none focus:ring-2 focus:ring-emerald-500/40 disabled:opacity-40"
-                      />
-                    </td>
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+          <button
+            type="button"
+            onClick={() => setCalcMode("ATTENDANCE_TO_BILL")}
+            className={`text-left rounded-2xl border p-3.5 transition cursor-pointer flex items-start gap-3 ${
+              calcMode === "ATTENDANCE_TO_BILL"
+                ? "border-emerald-500 bg-emerald-50/70 dark:bg-emerald-950/30 shadow-xs"
+                : "border-zinc-200/90 dark:border-zinc-800 bg-white dark:bg-zinc-900 hover:bg-zinc-50 dark:hover:bg-zinc-800/60"
+            }`}
+          >
+            <div
+              className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
+                calcMode === "ATTENDANCE_TO_BILL"
+                  ? "bg-emerald-600 text-white"
+                  : "bg-zinc-100 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-400"
+              }`}
+            >
+              <Calculator className="w-4 h-4" />
+            </div>
+            <div className="min-w-0">
+              <div className="text-sm font-bold text-zinc-950 dark:text-zinc-50">
+                {t("I Have Student Attendance", "मेरे पास बच्चों की हाजिरी है")}
+              </div>
+              <div className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
+                {t(
+                  "Enter Class 1–5 & 6–8 register totals → calculates bill ₹",
+                  "कक्षा 1–5 और 6–8 की कुल उपस्थिति डालें → बिल राशि बनेगी"
+                )}
+              </div>
+            </div>
+          </button>
 
-                    <td className="py-2 pl-2 pr-4 text-right">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          updateAttendanceLog(row.id, {
-                            isHoliday: !row.isHoliday,
-                          })
-                        }
-                        className={`text-[11px] font-semibold px-2.5 py-1 rounded-lg transition cursor-pointer ${
-                          row.isHoliday
-                            ? "bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300"
-                            : "bg-zinc-100 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-200 dark:hover:bg-zinc-700"
-                        }`}
-                      >
-                        {row.isHoliday ? "Holiday" : "Open"}
-                      </button>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          ) : (
-            <table className="w-full text-left border-collapse">
-              <thead>
-                <tr className="bg-zinc-50 dark:bg-zinc-900/60 border-b border-zinc-200 dark:border-zinc-800 text-[11px] font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
-                  <th className="py-2.5 pl-4 pr-2">Weekday &amp; Menu</th>
-                  <th className="py-2.5 px-2 text-center">Total 1–5</th>
-                  <th className="py-2.5 pl-2 pr-4 text-center">Total 6–8</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800/80 text-sm">
-                {(Object.keys(WEEKDAY_NAMES) as Weekday[]).map((wd) => (
-                  <tr key={wd}>
-                    <td className="py-2.5 pl-4 pr-2">
-                      <div className="font-semibold text-zinc-900 dark:text-zinc-100 text-xs sm:text-sm">
-                        {WEEKDAY_NAMES[wd]}
-                      </div>
-                      <div className="text-[11px] text-zinc-400 dark:text-zinc-500">
-                        {WEEKDAY_MENU_SHORT[wd]}
-                      </div>
-                    </td>
-                    <td className="py-2.5 px-2 text-center">
-                      <input
-                        type="number"
-                        inputMode="numeric"
-                        min={0}
-                        value={weekdayTotals[wd].c15}
-                        onChange={(e) =>
-                          updateWeekdayCount(wd, "c15", e.target.value)
-                        }
-                        className="w-20 text-center rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50/70 dark:bg-zinc-950 px-2 py-1.5 text-sm font-semibold text-zinc-950 dark:text-zinc-50 font-mono-num focus:bg-white dark:focus:bg-zinc-900 focus:outline-none focus:ring-2 focus:ring-emerald-500/40"
-                      />
-                    </td>
-                    <td className="py-2.5 pl-2 pr-4 text-center">
-                      <input
-                        type="number"
-                        inputMode="numeric"
-                        min={0}
-                        value={weekdayTotals[wd].c68}
-                        onChange={(e) =>
-                          updateWeekdayCount(wd, "c68", e.target.value)
-                        }
-                        className="w-20 text-center rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50/70 dark:bg-zinc-950 px-2 py-1.5 text-sm font-semibold text-zinc-950 dark:text-zinc-50 font-mono-num focus:bg-white dark:focus:bg-zinc-900 focus:outline-none focus:ring-2 focus:ring-emerald-500/40"
-                      />
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          )}
+          <button
+            type="button"
+            onClick={() => setCalcMode("BUDGET_TO_ATTENDANCE")}
+            className={`text-left rounded-2xl border p-3.5 transition cursor-pointer flex items-start gap-3 ${
+              calcMode === "BUDGET_TO_ATTENDANCE"
+                ? "border-emerald-500 bg-emerald-50/70 dark:bg-emerald-950/30 shadow-xs"
+                : "border-zinc-200/90 dark:border-zinc-800 bg-white dark:bg-zinc-900 hover:bg-zinc-50 dark:hover:bg-zinc-800/60"
+            }`}
+          >
+            <div
+              className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
+                calcMode === "BUDGET_TO_ATTENDANCE"
+                  ? "bg-emerald-600 text-white"
+                  : "bg-zinc-100 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-400"
+              }`}
+            >
+              <Coins className="w-4 h-4" />
+            </div>
+            <div className="min-w-0">
+              <div className="text-sm font-bold text-zinc-950 dark:text-zinc-50">
+                {t("I Have Fixed Govt. Fund (₹)", "मेरे पास तय सरकारी राशि है")}
+              </div>
+              <div className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
+                {t(
+                  "Enter sanctioned amount ₹ → matches meals with ₹0 left",
+                  "मंजूर राशि ₹ डालें → ₹0 शेष वाला बिल अपने आप बनेगा"
+                )}
+              </div>
+            </div>
+          </button>
         </div>
       </section>
 
-      {/* Clean Bill Summary & Generate Action Card */}
-      <section className="bg-white dark:bg-zinc-900 rounded-2xl border border-zinc-200/90 dark:border-zinc-800 overflow-hidden shadow-[0_1px_2px_rgba(0,0,0,0.03)]">
+      {/* Step 3: Attendance vs Budget Input Panel */}
+      {calcMode === "ATTENDANCE_TO_BILL" ? (
+        <section className="bg-white dark:bg-zinc-900 rounded-2xl border border-zinc-200/90 dark:border-zinc-800 p-4 space-y-4 shadow-[0_1px_2px_rgba(0,0,0,0.03)]">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="flex items-center gap-2">
+                <span className="w-5 h-5 rounded-full bg-emerald-600 text-white text-[11px] font-bold flex items-center justify-center shrink-0">
+                  3
+                </span>
+                <h2 className="text-sm font-bold text-zinc-950 dark:text-zinc-50">
+                  {tb("Monthly Student Meals", "महीने की कुल छात्र उपस्थिति")}
+                </h2>
+                {attendanceSaveStatus === "saving" && (
+                  <span className="text-[11px] text-zinc-400">
+                    {t("Saving...", "सेव हो रहा है...")}
+                  </span>
+                )}
+                {attendanceSaveStatus === "saved" && (
+                  <span className="text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
+                    {t("Saved", "सेव हो गया")}
+                  </span>
+                )}
+                {attendanceSaveStatus === "error" && (
+                  <span className="text-[11px] font-medium text-rose-600 dark:text-rose-400">
+                    {t("Save failed", "सेव नहीं हुआ")}
+                  </span>
+                )}
+              </div>
+              <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
+                {t(
+                  `Enter total attendance for ${localizedMonthLabel} from your register.`,
+                  `${localizedMonthLabel} के लिए रजिस्टर से कुल भोजन संख्या डालें।`
+                )}
+              </p>
+              {attendanceSaveError && (
+                <p className="text-[11px] text-rose-600 dark:text-rose-400 mt-0.5">
+                  {attendanceSaveError}
+                </p>
+              )}
+            </div>
+
+            {selectedSchool && (
+              <button
+                type="button"
+                onClick={() => void fillWithEnrolled85()}
+                className="text-xs font-semibold text-emerald-700 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/50 hover:bg-emerald-100 dark:hover:bg-emerald-900/50 px-3 py-1.5 rounded-lg transition cursor-pointer"
+              >
+                {t("Estimate 85% Attendance", "85% अनुमानित भरें")}
+              </button>
+            )}
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <label className="block rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-950/60 p-3.5 focus-within:border-emerald-500 transition-colors">
+              <span className="block text-xs font-semibold text-zinc-600 dark:text-zinc-300">
+                {t("Class 1–5 Total Meals", "कक्षा 1–5 कुल उपस्थिति")}
+              </span>
+              <input
+                type="number"
+                inputMode="numeric"
+                min={0}
+                value={students1To5Input}
+                onChange={(e) => handleCase1InputChange("1_5", e.target.value)}
+                placeholder="0"
+                className="mt-1.5 w-full bg-transparent text-2xl font-extrabold font-mono-num text-zinc-950 dark:text-zinc-50 focus:outline-none"
+              />
+              <span className="block text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
+                {selectedSchool
+                  ? `${selectedSchool.enrolled1To5} ${t(
+                      "enrolled",
+                      "नामांकित"
+                    )} • ~${Math.round(
+                      case1Students1To5 / Math.max(1, totalOpenDays)
+                    )}/${t("day", "दिन")}`
+                  : t(
+                      "Primary (Class I–V) monthly total",
+                      "प्राथमिक (कक्षा 1–5) मासिक योग"
+                    )}
+              </span>
+            </label>
+
+            <label className="block rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-950/60 p-3.5 focus-within:border-emerald-500 transition-colors">
+              <span className="block text-xs font-semibold text-zinc-600 dark:text-zinc-300">
+                {t("Class 6–8 Total Meals", "कक्षा 6–8 कुल उपस्थिति")}
+              </span>
+              <input
+                type="number"
+                inputMode="numeric"
+                min={0}
+                value={students6To8Input}
+                onChange={(e) => handleCase1InputChange("6_8", e.target.value)}
+                placeholder="0"
+                className="mt-1.5 w-full bg-transparent text-2xl font-extrabold font-mono-num text-zinc-950 dark:text-zinc-50 focus:outline-none"
+              />
+              <span className="block text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
+                {selectedSchool
+                  ? `${selectedSchool.enrolled6To8} ${t(
+                      "enrolled",
+                      "नामांकित"
+                    )} • ~${Math.round(
+                      case1Students6To8 / Math.max(1, totalOpenDays)
+                    )}/${t("day", "दिन")}`
+                  : t(
+                      "Upper Primary (Class VI–VIII) monthly total",
+                      "मध्य (कक्षा 6–8) मासिक योग"
+                    )}
+              </span>
+            </label>
+          </div>
+
+          <div className="flex justify-end pt-1 border-t border-zinc-100 dark:border-zinc-800 text-xs">
+            <button
+              type="button"
+              onClick={() => setShowWeekdaySplit((v) => !v)}
+              className="inline-flex items-center gap-1 font-medium text-zinc-500 dark:text-zinc-400 hover:text-emerald-700 dark:hover:text-emerald-400 cursor-pointer"
+            >
+              {showWeekdaySplit
+                ? t("Hide daily split & options", "दैनिक विभाजन छुपाएं")
+                : t(
+                    "View Mon–Sat daily split",
+                    "सोम–शनि दैनिक विभाजन देखें"
+                  )}
+              {showWeekdaySplit ? (
+                <ChevronUp className="w-3.5 h-3.5" />
+              ) : (
+                <ChevronDown className="w-3.5 h-3.5" />
+              )}
+            </button>
+          </div>
+        </section>
+      ) : (
+        <section className="bg-white dark:bg-zinc-900 rounded-2xl border border-zinc-200/90 dark:border-zinc-800 p-4 space-y-4 shadow-[0_1px_2px_rgba(0,0,0,0.03)]">
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div>
+              <div className="flex items-center gap-2">
+                <span className="w-5 h-5 rounded-full bg-emerald-600 text-white text-[11px] font-bold flex items-center justify-center shrink-0">
+                  3
+                </span>
+                <h2 className="text-sm font-bold text-zinc-950 dark:text-zinc-50">
+                  {tb(
+                    "Match Bill to Fund (₹0 Balance)",
+                    "सरकारी राशि से बिल मिलान (₹0 शेष)"
+                  )}
+                </h2>
+              </div>
+              <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
+                {t(
+                  "Enter your sanctioned fund amount and the app calculates exact attendance & items so ₹0 remains.",
+                  "अपनी मंजूर सरकारी राशि डालें — ऐप अपने आप छात्र संख्या और राशन तय करेगा ताकि ₹0 शेष रहे।"
+                )}
+              </p>
+            </div>
+            <div
+              className={`inline-flex items-center gap-1.5 text-xs font-semibold px-2.5 py-1 rounded-lg ${
+                case2Result.remainingBalance === 0
+                  ? "bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-400"
+                  : "bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300"
+              }`}
+            >
+              <CheckCircle2 className="w-3.5 h-3.5" />
+              {case2Result.remainingBalance === 0
+                ? t("Exact ₹0 Match", "पूरा ₹0 मिलान")
+                : `₹${formatInrCurrency(case2Result.remainingBalance)} ${t(
+                    "left",
+                    "शेष"
+                  )}`}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-950/60 p-3.5 space-y-2 focus-within:border-emerald-500 transition-colors">
+              <label className="block">
+                <span className="block text-xs font-semibold text-zinc-600 dark:text-zinc-300">
+                  {t("Sanctioned Fund Amount (₹)", "सरकारी फंड राशि (₹)")}
+                </span>
+                <div className="mt-1 flex items-center gap-1">
+                  <span className="text-xl font-bold text-zinc-400">₹</span>
+                  <input
+                    type="number"
+                    inputMode="numeric"
+                    min={0}
+                    value={budgetInput}
+                    onChange={(e) =>
+                      setBudgetInput(
+                        e.target.value === ""
+                          ? ""
+                          : String(Math.max(0, Number(e.target.value) || 0))
+                      )
+                    }
+                    placeholder="50000"
+                    className="w-full bg-transparent text-2xl font-extrabold font-mono-num text-zinc-950 dark:text-zinc-50 focus:outline-none"
+                  />
+                </div>
+              </label>
+
+              <div className="flex flex-wrap gap-1.5">
+                {BUDGET_PRESETS.map((amt) => (
+                  <button
+                    key={amt}
+                    type="button"
+                    onClick={() => setBudgetInput(String(amt))}
+                    className="text-xs font-semibold font-mono-num px-2.5 py-1 rounded-lg bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-700 text-zinc-700 dark:text-zinc-300 hover:border-emerald-500 cursor-pointer"
+                  >
+                    ₹{amt.toLocaleString("en-IN")}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-950/60 p-3.5 space-y-2">
+              <div className="flex items-center justify-between text-xs font-semibold text-zinc-600 dark:text-zinc-300">
+                <span>{t("Class Split", "कक्षा अनुपात")}</span>
+                <span className="font-mono-num text-zinc-800 dark:text-zinc-200">
+                  1–5: {activeShare15Pct}% • 6–8: {100 - activeShare15Pct}%
+                </span>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={100}
+                value={activeShare15Pct}
+                onChange={(e) => setCustomShare15Pct(Number(e.target.value))}
+                aria-label={t(
+                  "Class 1 to 5 share percentage",
+                  "कक्षा 1 से 5 प्रतिशत"
+                )}
+                className="w-full accent-emerald-600 cursor-pointer"
+              />
+              <div className="flex flex-wrap items-center justify-between gap-1 text-xs">
+                <button
+                  type="button"
+                  onClick={() => setCustomShare15Pct(null)}
+                  className="font-semibold text-emerald-700 dark:text-emerald-400 hover:underline cursor-pointer"
+                >
+                  {t("School Ratio", "विद्यालय अनुपात")} (
+                  {schoolDefaultShare15Pct}%)
+                </button>
+                <div className="flex gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setCustomShare15Pct(100)}
+                    className="px-2 py-0.5 rounded bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300 cursor-pointer"
+                  >
+                    {t("1–5 Only", "केवल 1–5")}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setCustomShare15Pct(50)}
+                    className="px-2 py-0.5 rounded bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300 cursor-pointer"
+                  >
+                    50 / 50
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* Solved Attendance Output */}
+          <div className="grid grid-cols-3 gap-2.5 pt-1">
+            <div className="rounded-xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200/70 dark:border-emerald-900/50 p-3">
+              <div className="text-xs font-medium text-emerald-800 dark:text-emerald-300">
+                {t("Class 1–5 Meals", "कक्षा 1–5")}
+              </div>
+              <div className="text-lg sm:text-xl font-extrabold font-mono-num text-emerald-950 dark:text-emerald-100 mt-0.5">
+                {case2Result.total1To5.toLocaleString("en-IN")}
+              </div>
+            </div>
+
+            <div className="rounded-xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200/70 dark:border-emerald-900/50 p-3">
+              <div className="text-xs font-medium text-emerald-800 dark:text-emerald-300">
+                {t("Class 6–8 Meals", "कक्षा 6–8")}
+              </div>
+              <div className="text-lg sm:text-xl font-extrabold font-mono-num text-emerald-950 dark:text-emerald-100 mt-0.5">
+                {case2Result.total6To8.toLocaleString("en-IN")}
+              </div>
+            </div>
+
+            <div className="rounded-xl bg-zinc-50 dark:bg-zinc-950/60 border border-zinc-200/80 dark:border-zinc-800 p-3">
+              <div className="text-xs font-medium text-zinc-500 dark:text-zinc-400">
+                {t("Total Meals", "कुल भोजन")}
+              </div>
+              <div className="text-lg sm:text-xl font-extrabold font-mono-num text-zinc-950 dark:text-zinc-50 mt-0.5">
+                {(
+                  case2Result.total1To5 + case2Result.total6To8
+                ).toLocaleString("en-IN")}
+              </div>
+            </div>
+          </div>
+
+          <div className="flex justify-end pt-1 border-t border-zinc-100 dark:border-zinc-800 text-xs">
+            <button
+              type="button"
+              onClick={() => setShowWeekdaySplit((v) => !v)}
+              className="inline-flex items-center gap-1 font-medium text-zinc-500 dark:text-zinc-400 hover:text-emerald-700 dark:hover:text-emerald-400 cursor-pointer"
+            >
+              {showWeekdaySplit
+                ? t("Hide daily split & options", "दैनिक विभाजन छुपाएं")
+                : t(
+                    "View Mon–Sat daily split",
+                    "सोम–शनि दैनिक विभाजन देखें"
+                  )}
+              {showWeekdaySplit ? (
+                <ChevronUp className="w-3.5 h-3.5" />
+              ) : (
+                <ChevronDown className="w-3.5 h-3.5" />
+              )}
+            </button>
+          </div>
+        </section>
+      )}
+
+      {/* Collapsible Mon-Sat Weekday Distribution */}
+      {showWeekdaySplit && (
+        <section className="bg-white dark:bg-zinc-900 rounded-2xl border border-zinc-200/90 dark:border-zinc-800 overflow-hidden shadow-[0_1px_2px_rgba(0,0,0,0.03)]">
+          <div className="px-4 py-3 bg-zinc-50 dark:bg-zinc-900/60 border-b border-zinc-200 dark:border-zinc-800 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span className="font-semibold text-zinc-700 dark:text-zinc-300">
+              {t("Daily Split", "दैनिक विभाजन")} ({localizedMonthLabel})
+            </span>
+            <div className="inline-flex items-center gap-2 text-zinc-500 dark:text-zinc-400">
+              <span>{t("Split:", "बंटवारा:")}</span>
+              <div className="inline-flex bg-zinc-200/70 dark:bg-zinc-800 p-0.5 rounded-lg">
+                <button
+                  type="button"
+                  onClick={() => setDistributionMode("CALENDAR")}
+                  className={`px-2 py-0.5 rounded-md font-medium transition cursor-pointer ${
+                    distributionMode === "CALENDAR"
+                      ? "bg-white dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100 shadow-xs"
+                      : "text-zinc-500 dark:text-zinc-400"
+                  }`}
+                >
+                  {t("Calendar Days", "कैलेंडर अनुसार")}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDistributionMode("EQUAL")}
+                  className={`px-2 py-0.5 rounded-md font-medium transition cursor-pointer ${
+                    distributionMode === "EQUAL"
+                      ? "bg-white dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100 shadow-xs"
+                      : "text-zinc-500 dark:text-zinc-400"
+                  }`}
+                >
+                  {t("Equal Mon–Sat", "बराबर सोम–शनि")}
+                </button>
+              </div>
+            </div>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse text-xs sm:text-sm">
+              <thead>
+                <tr className="border-b border-zinc-200 dark:border-zinc-800 text-[11px] font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
+                  <th className="py-2 pl-4 pr-2">
+                    {t("Day & Menu", "दिन और मेनू")}
+                  </th>
+                  <th className="py-2 px-2 text-center">
+                    {t("Days", "दिन")}
+                  </th>
+                  <th className="py-2 px-2 text-right">
+                    {t("Class 1–5", "कक्षा 1–5")}
+                  </th>
+                  <th className="py-2 pl-2 pr-4 text-right">
+                    {t("Class 6–8", "कक्षा 6–8")}
+                  </th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800/80">
+                {WEEKDAYS.map((wd) => (
+                  <tr key={wd}>
+                    <td className="py-2 pl-4 pr-2">
+                      <div className="font-semibold text-zinc-900 dark:text-zinc-100">
+                        {lang === "hi"
+                          ? WEEKDAY_NAMES[wd].hi
+                          : lang === "both"
+                          ? `${WEEKDAY_NAMES[wd].en} • ${WEEKDAY_NAMES[wd].hi}`
+                          : WEEKDAY_NAMES[wd].en}
+                      </div>
+                      <div className="text-[11px] text-zinc-400 dark:text-zinc-500">
+                        {weekdayMenuSummary[wd]}
+                      </div>
+                    </td>
+                    <td className="py-2 px-2 text-center font-mono-num text-zinc-500 dark:text-zinc-400">
+                      {monthWeekdayCounts[wd]}
+                    </td>
+                    <td className="py-2 px-2 text-right font-mono-num font-semibold text-zinc-900 dark:text-zinc-100">
+                      {activeWeekdaySplit[wd].c15.toLocaleString("en-IN")}
+                    </td>
+                    <td className="py-2 pl-2 pr-4 text-right font-mono-num font-semibold text-zinc-900 dark:text-zinc-100">
+                      {activeWeekdaySplit[wd].c68.toLocaleString("en-IN")}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
+
+      {/* Common Rice (Chawal) Card */}
+      <section className="bg-white dark:bg-zinc-900 rounded-2xl border border-zinc-200/90 dark:border-zinc-800 p-3.5 sm:px-4 flex flex-wrap items-center justify-between gap-3 shadow-[0_1px_2px_rgba(0,0,0,0.03)]">
+        <div className="flex items-center gap-3">
+          <div className="w-9 h-9 rounded-xl bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300 flex items-center justify-center shrink-0">
+            <Wheat className="w-4 h-4" />
+          </div>
+          <div>
+            <div className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">
+              {primaryGovtItem
+                ? lang === "hi"
+                  ? primaryGovtItem.hindiName ||
+                    formatShortItemLabel(primaryGovtItem.name)
+                  : formatShortItemLabel(primaryGovtItem.name)
+                : t("Rice (Chawal)", "चावल")}{" "}
+              {t("Needed:", "आवश्यक:")}{" "}
+              <span className="font-mono-num font-bold">
+                {activeRiceQtyKg.toFixed(3)} kg
+              </span>
+            </div>
+            <div className="text-xs text-zinc-500 dark:text-zinc-400">
+              {riceNormRule
+                ? `${riceNormRule.gramsOrQty1To5}${
+                    riceNormRule.unit === "G" ? "g" : "pc"
+                  } (1–5), ${riceNormRule.gramsOrQty6To8}${
+                    riceNormRule.unit === "G" ? "g" : "pc"
+                  } (6–8) • ${t(
+                    "Usually supplied free by govt",
+                    "सरकार द्वारा निःशुल्क मिलता है"
+                  )}`
+                : t(
+                    "Usually supplied free by government",
+                    "सरकार द्वारा निःशुल्क मिलता है"
+                  )}
+            </div>
+            {includeRiceInBill && hasZeroRateGovtItem && (
+              <button
+                type="button"
+                onClick={() => setShowBreakup(true)}
+                className="text-xs font-semibold text-amber-700 dark:text-amber-300 hover:underline mt-0.5 cursor-pointer"
+              >
+                {t(
+                  "Rice price is ₹0 — tap to enter price below",
+                  "चावल का दाम ₹0 है — नीचे दाम भरने के लिए दबाएं"
+                )}
+              </button>
+            )}
+          </div>
+        </div>
+
+        <label className="inline-flex items-center gap-2 text-xs font-semibold text-zinc-700 dark:text-zinc-300 cursor-pointer select-none">
+          <input
+            type="checkbox"
+            checked={includeRiceInBill}
+            onChange={(e) => setIncludeRiceInBill(e.target.checked)}
+            className="w-4 h-4 rounded accent-emerald-600 cursor-pointer"
+          />
+          {t("Include in bill", "बिल में जोड़ें")}
+        </label>
+      </section>
+
+      {invoiceError && (
+        <div className="rounded-2xl border border-rose-200 dark:border-rose-900/60 bg-rose-50 dark:bg-rose-950/40 px-4 py-2.5 text-xs font-medium text-rose-700 dark:text-rose-300">
+          {invoiceError}
+        </div>
+      )}
+
+      {/* Bill Summary & Create CTA */}
+      <section className="bg-gradient-to-br from-white via-white to-emerald-50/50 dark:from-zinc-900 dark:via-zinc-900 dark:to-emerald-950/20 rounded-2xl border border-zinc-200/90 dark:border-zinc-800 overflow-hidden shadow-[0_1px_3px_rgba(0,0,0,0.04)]">
         <div className="p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div>
             <div className="text-xs font-medium text-zinc-500 dark:text-zinc-400">
-              {billingCycle === "MONTHLY" ? "Monthly Bill" : "Weekly Bill"} •{" "}
-              {totalKgs.toFixed(2)} KGs total
+              {localizedMonthLabel} • {totalKgs.toFixed(3)} kg{" "}
+              {t("total ration", "कुल राशन")}
             </div>
-            <div className="text-2xl sm:text-3xl font-extrabold text-zinc-950 dark:text-zinc-50 font-mono-num mt-0.5">
-              ₹{formatInrCurrency(summary.grandTotal)}
+            <div className="text-3xl font-extrabold text-zinc-950 dark:text-zinc-50 font-mono-num mt-0.5">
+              ₹{formatInrCurrency(activeSummary.grandTotal)}
             </div>
             <div className="text-xs text-zinc-500 dark:text-zinc-400 mt-1">
-              Subtotal ₹{formatInrCurrency(summary.subtotal)} + GST ₹
-              {formatInrCurrency(summary.totalTax)} •{" "}
+              {t("Subtotal", "उप-योग")} ₹
+              {formatInrCurrency(activeSummary.subtotal)} + GST ₹
+              {formatInrCurrency(activeSummary.totalTax)} •{" "}
               <button
                 type="button"
                 onClick={() => setShowBreakup((v) => !v)}
                 className="inline-flex items-center gap-0.5 font-semibold text-emerald-700 dark:text-emerald-400 hover:underline cursor-pointer"
               >
-                {showBreakup ? "Hide 11 items" : "View & edit rates"}
+                {showBreakup
+                  ? t("Hide items", "सामान छुपाएं")
+                  : t(
+                      `Review ${activeLines.length} items & adjust prices`,
+                      `${activeLines.length} सामान देखें और दाम बदलें`
+                    )}
                 {showBreakup ? (
                   <ChevronUp className="w-3.5 h-3.5" />
                 ) : (
@@ -487,77 +1522,230 @@ export default function AttendancePage() {
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={handleGenerateInvoice}
-            className="inline-flex items-center justify-center gap-2 bg-emerald-600 hover:bg-emerald-700 active:scale-[0.98] text-white font-semibold text-sm px-5 py-3 rounded-xl shadow-xs transition cursor-pointer shrink-0"
-          >
-            Create &amp; Print A4 Bill
-            <ArrowRight className="w-4 h-4" />
-          </button>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              disabled={
+                creatingInvoice ||
+                !selectedSchool ||
+                !selectedVendor ||
+                activeSummary.grandTotal <= 0
+              }
+              onClick={() => void handleGenerateInvoice("DRAFT")}
+              className="inline-flex items-center justify-center gap-1.5 bg-white dark:bg-zinc-800 hover:bg-zinc-50 dark:hover:bg-zinc-700 border border-zinc-200 dark:border-zinc-700 text-zinc-800 dark:text-zinc-100 font-semibold text-xs sm:text-sm px-4 py-3 rounded-xl transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+            >
+              <Save className="w-4 h-4" />
+              {t("Save Draft", "ड्राफ्ट सेव")}
+            </button>
+
+            <button
+              type="button"
+              disabled={
+                creatingInvoice ||
+                !selectedSchool ||
+                !selectedVendor ||
+                activeSummary.grandTotal <= 0
+              }
+              onClick={() => void handleGenerateInvoice("ISSUED")}
+              className="inline-flex items-center justify-center gap-2 bg-emerald-600 hover:bg-emerald-700 active:scale-[0.98] text-white font-semibold text-sm px-5 py-3 rounded-xl shadow-xs transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+            >
+              {creatingInvoice
+                ? t("Creating Bill...", "बिल बन रहा है...")
+                : t("Create Monthly Bill", "मासिक बिल बनाएं")}
+              <ArrowRight className="w-4 h-4" />
+            </button>
+          </div>
         </div>
 
-        {/* Collapsible 11-Item & Rate Override Table */}
+        {/* Collapsible Item & Rate Table */}
         {showBreakup && (
-          <div className="border-t border-zinc-200 dark:border-zinc-800 overflow-x-auto">
-            <table className="w-full text-left text-xs sm:text-sm">
-              <thead className="bg-zinc-50 dark:bg-zinc-900/60 text-zinc-500 dark:text-zinc-400 border-b border-zinc-200 dark:border-zinc-800">
-                <tr>
-                  <th className="py-2.5 pl-4 pr-2 font-semibold">Item</th>
-                  <th className="py-2.5 px-2 font-semibold text-right">Qty</th>
-                  <th className="py-2.5 px-2 font-semibold text-right">
-                    Rate (₹)
-                  </th>
-                  <th className="py-2.5 px-2 font-semibold text-right">GST</th>
-                  <th className="py-2.5 pl-2 pr-4 font-semibold text-right">
-                    Amount
-                  </th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800/80">
-                {computedLines.map((line) => (
-                  <tr key={line.itemId}>
-                    <td className="py-2 pl-4 pr-2 font-medium text-zinc-900 dark:text-zinc-100">
-                      {line.description}
-                    </td>
-                    <td className="py-2 px-2 text-right font-mono-num text-zinc-600 dark:text-zinc-300">
-                      {line.unit === "KGS" ? line.qty.toFixed(3) : line.qty}{" "}
-                      <span className="text-[11px] text-zinc-400">
-                        {line.unit}
-                      </span>
-                    </td>
-                    <td className="py-2 px-2 text-right">
-                      <input
-                        type="number"
-                        inputMode="decimal"
-                        min={0}
-                        value={line.rate}
-                        onChange={(e) =>
-                          setCustomRates((prev) => ({
-                            ...prev,
-                            [line.itemId]: Math.max(
-                              0,
-                              Number(e.target.value) || 0
-                            ),
-                          }))
-                        }
-                        aria-label={`Rate for ${line.description}`}
-                        className="w-16 text-right rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-2 py-1 text-xs font-semibold font-mono-num"
-                      />
-                    </td>
-                    <td className="py-2 px-2 text-right font-mono-num text-zinc-500 dark:text-zinc-400">
-                      {line.gstRate}%
-                    </td>
-                    <td className="py-2 pl-2 pr-4 text-right font-semibold font-mono-num text-zinc-900 dark:text-zinc-100">
-                      ₹{formatInrCurrency(line.amount)}
-                    </td>
+          <div className="border-t border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900">
+            <div className="px-4 py-2.5 bg-zinc-50/80 dark:bg-zinc-950/40 border-b border-zinc-200/80 dark:border-zinc-800 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="text-zinc-600 dark:text-zinc-300">
+                {t(
+                  "Adjust any price for this bill",
+                  "इस बिल के लिए किसी भी सामान का दाम बदलें"
+                )}
+                {activeCardOverrideCount > 0 && (
+                  <span className="ml-1.5 text-[11px] font-semibold text-emerald-700 dark:text-emerald-400">
+                    ({activeCardOverrideCount}{" "}
+                    {t("custom prices active", "कस्टम दाम लागू")})
+                  </span>
+                )}
+                {rateSaveNotice && (
+                  <span className="ml-2 text-[11px] font-semibold text-emerald-700 dark:text-emerald-400">
+                    • {rateSaveNotice}
+                  </span>
+                )}
+              </div>
+
+              {customOverrideCount > 0 && (
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={savingBillRates}
+                    onClick={() => {
+                      setCustomRates({});
+                      setRateSaveNotice(null);
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-[11px] font-semibold text-zinc-600 dark:text-zinc-300 hover:bg-zinc-50 dark:hover:bg-zinc-800 cursor-pointer disabled:opacity-50"
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                    {t("Reset", "रीसेट")} ({customOverrideCount})
+                  </button>
+                  <button
+                    type="button"
+                    disabled={savingBillRates}
+                    onClick={() => void handleSaveBillRatesToCard()}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-semibold cursor-pointer disabled:opacity-50"
+                  >
+                    <Save className="w-3 h-3" />
+                    {savingBillRates
+                      ? t("Saving...", "सेव हो रहा है...")
+                      : t("Save these prices", "ये दाम सेव करें")}
+                  </button>
+                </div>
+              )}
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs sm:text-sm">
+                <thead className="bg-zinc-50 dark:bg-zinc-900/60 text-zinc-500 dark:text-zinc-400 border-b border-zinc-200 dark:border-zinc-800">
+                  <tr>
+                    <th className="py-2.5 pl-4 pr-2 font-semibold">
+                      {t("Item", "सामान")}
+                    </th>
+                    <th className="py-2.5 px-2 font-semibold text-right">
+                      {t("Qty", "मात्रा")}
+                    </th>
+                    <th className="py-2.5 px-2 font-semibold text-right">
+                      {t("Price (₹)", "दर (₹)")}
+                    </th>
+                    <th className="py-2.5 pl-2 pr-4 font-semibold text-right">
+                      {t("Amount", "राशि")}
+                    </th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
+                </thead>
+                <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800/80">
+                  {activeLines.map((line) => {
+                    const rateInfo = resolvedRates.resolvedByItem[line.itemId];
+                    const source = rateInfo?.source ?? "GLOBAL_DEFAULT";
+                    const badge = RATE_SOURCE_STYLE[source];
+                    const itemMeta = itemById.get(line.itemId);
+                    const title = formatItemTitle(
+                      {
+                        name: line.description,
+                        hindiName: itemMeta?.hindiName ?? "",
+                      },
+                      lang
+                    );
+
+                    return (
+                      <tr key={line.itemId}>
+                        <td className="py-2.5 pl-4 pr-2">
+                          <div className="font-medium text-zinc-900 dark:text-zinc-100">
+                            {title.primary}
+                          </div>
+                          {(title.secondary || line.gstRate > 0) && (
+                            <div className="text-[11px] text-zinc-400">
+                              {title.secondary}
+                              {title.secondary && line.gstRate > 0 ? " • " : ""}
+                              {line.gstRate > 0 ? `${line.gstRate}% GST` : ""}
+                            </div>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-2 text-right font-mono-num text-zinc-600 dark:text-zinc-300">
+                          {line.unit === "KGS"
+                            ? line.qty.toFixed(3)
+                            : line.qty}{" "}
+                          <span className="text-[11px] text-zinc-400">
+                            {line.unit}
+                          </span>
+                        </td>
+                        <td className="py-2.5 px-2 text-right">
+                          <div className="inline-flex items-center justify-end gap-1.5">
+                            {source !== "GLOBAL_DEFAULT" && (
+                              <span
+                                className={`text-[10px] font-semibold px-1.5 py-0.5 rounded ${badge.className}`}
+                              >
+                                {t(badge.en, badge.hi)}
+                              </span>
+                            )}
+                            <input
+                              type="number"
+                              inputMode="decimal"
+                              min={0}
+                              step="0.01"
+                              value={line.rate}
+                              onChange={(e) => {
+                                setRateSaveNotice(null);
+                                const val = Math.max(
+                                  0,
+                                  Number(e.target.value) || 0
+                                );
+                                setCustomRates((prev) => ({
+                                  ...prev,
+                                  [line.itemId]: val,
+                                }));
+                              }}
+                              aria-label={`${t("Price for", "दर:")} ${
+                                line.description
+                              }`}
+                              className="w-16 text-right rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-2 py-1 text-xs font-semibold font-mono-num"
+                            />
+                            {source === "CUSTOM_BILL" && (
+                              <button
+                                type="button"
+                                title={t(
+                                  `Reset to ₹${rateInfo?.baseRate ?? 0}`,
+                                  `₹${rateInfo?.baseRate ?? 0} पर वापस लाएं`
+                                )}
+                                onClick={() =>
+                                  setCustomRates((prev) => {
+                                    const next = { ...prev };
+                                    delete next[line.itemId];
+                                    return next;
+                                  })
+                                }
+                                className="p-0.5 text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200 cursor-pointer"
+                              >
+                                <RotateCcw className="w-3 h-3" />
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                        <td className="py-2.5 pl-2 pr-4 text-right font-semibold font-mono-num text-zinc-900 dark:text-zinc-100">
+                          ₹{formatInrCurrency(line.amount)}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
           </div>
         )}
       </section>
+
+      <SchoolFormModal
+        open={schoolModalOpen}
+        initialSchool={null}
+        onClose={() => setSchoolModalOpen(false)}
+        onSubmit={async (values) => {
+          const created = await createSchool(values);
+          setSelectedSchoolId(created.id);
+        }}
+      />
+
+      <VendorFormModal
+        open={vendorModalOpen}
+        initialVendor={null}
+        onClose={() => setVendorModalOpen(false)}
+        onSubmit={async (values) => {
+          const created = await createVendor(values);
+          setSelectedVendorId(created.id);
+        }}
+      />
     </div>
   );
 }

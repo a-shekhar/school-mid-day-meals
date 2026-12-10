@@ -53,8 +53,12 @@ function buildInvoicePdfDoc(invoice: Invoice): {
   y += 5;
   doc.setFont("helvetica", "normal");
   doc.setFontSize(8.5);
-  const addressLines = doc.splitTextToSize(invoice.vendor.address, 118);
-  doc.text(addressLines, margin, y);
+  const addressLines = invoice.vendor.address
+    ? doc.splitTextToSize(invoice.vendor.address, 118)
+    : [];
+  if (addressLines.length > 0) {
+    doc.text(addressLines, margin, y);
+  }
 
   doc.text("Sl. No.-", 150, y);
   doc.setFont("helvetica", "bold");
@@ -66,9 +70,11 @@ function buildInvoicePdfDoc(invoice: Invoice): {
     align: "right",
   });
 
-  y += Math.max(addressLines.length * 4, 4) + 1;
-  doc.text(`GSTIN/UIN: ${invoice.vendor.gstin}`, margin, y);
-  y += 4.2;
+  y += (addressLines.length > 0 ? Math.max(addressLines.length * 4, 4) : 0) + 1;
+  if (invoice.vendor.gstin) {
+    doc.text(`GSTIN/UIN: ${invoice.vendor.gstin}`, margin, y);
+    y += 4.2;
+  }
   doc.text(
     `State Name : ${invoice.vendor.stateName}, Code : ${invoice.vendor.stateCode}`,
     margin,
@@ -313,20 +319,39 @@ function buildInvoicePdfDoc(invoice: Invoice): {
 
   // Bank Details & Signatory
   y += 5;
-  doc.setFont("helvetica", "bold");
-  doc.setFontSize(8.2);
-  doc.text("COMPANY'S BANK DETAILS", margin, y);
+  if (
+    invoice.vendor.bankAccountHolder ||
+    invoice.vendor.bankName ||
+    invoice.vendor.bankAccountNo ||
+    invoice.vendor.branchIfsc
+  ) {
+    doc.setFont("helvetica", "bold");
+    doc.setFontSize(8.2);
+    doc.text("COMPANY'S BANK DETAILS", margin, y);
 
-  doc.setFont("helvetica", "normal");
-  doc.setFontSize(8);
-  doc.text(
-    `A/c Holder's Name : ${invoice.vendor.bankAccountHolder}`,
-    margin,
-    y + 4.5
-  );
-  doc.text(`Bank Name : ${invoice.vendor.bankName}`, margin, y + 9);
-  doc.text(`A/c No. : ${invoice.vendor.bankAccountNo}`, margin, y + 13.5);
-  doc.text(`Branch & IFSC : ${invoice.vendor.branchIfsc}`, margin, y + 18);
+    doc.setFont("helvetica", "normal");
+    doc.setFontSize(8);
+    let bankY = y + 4.5;
+    if (invoice.vendor.bankAccountHolder) {
+      doc.text(
+        `A/c Holder's Name : ${invoice.vendor.bankAccountHolder}`,
+        margin,
+        bankY
+      );
+      bankY += 4.5;
+    }
+    if (invoice.vendor.bankName) {
+      doc.text(`Bank Name : ${invoice.vendor.bankName}`, margin, bankY);
+      bankY += 4.5;
+    }
+    if (invoice.vendor.bankAccountNo) {
+      doc.text(`A/c No. : ${invoice.vendor.bankAccountNo}`, margin, bankY);
+      bankY += 4.5;
+    }
+    if (invoice.vendor.branchIfsc) {
+      doc.text(`Branch & IFSC : ${invoice.vendor.branchIfsc}`, margin, bankY);
+    }
+  }
 
   doc.setFontSize(7.5);
   doc.setTextColor(100, 100, 100);
@@ -365,4 +390,189 @@ function buildInvoicePdfDoc(invoice: Invoice): {
 export function downloadInvoicePdf(invoice: Invoice): void {
   const { doc, filename } = buildInvoicePdfDoc(invoice);
   doc.save(filename);
+}
+
+export function downloadMonthlySummaryPdf(
+  invoices: Invoice[],
+  subtitle = "All Monthly Bills Register"
+): void {
+  if (invoices.length === 0) return;
+
+  const doc = new jsPDF({
+    orientation: "landscape",
+    unit: "mm",
+    format: "a4",
+  }) as DocWithAutoTable;
+
+  const pageWidth = 297;
+  const margin = 12;
+
+  doc.setFont("helvetica", "bold");
+  doc.setFontSize(14);
+  doc.text("PM POSHAN / MID-DAY MEAL — BILLS SUMMARY REGISTER", pageWidth / 2, 16, {
+    align: "center",
+  });
+
+  doc.setFont("helvetica", "normal");
+  doc.setFontSize(9.5);
+  doc.text(
+    `${subtitle}  •  Generated on ${new Date().toISOString().slice(0, 10)}`,
+    pageWidth / 2,
+    22,
+    { align: "center" }
+  );
+
+  let totalC15 = 0;
+  let totalC68 = 0;
+  let totalRice = 0;
+  let totalAmount = 0;
+
+  const bodyRows = invoices.map((inv) => {
+    const activeFactor = inv.status === "CANCELLED" ? 0 : 1;
+    const c15 = inv.totalStudents1To5 ?? 0;
+    const c68 = inv.totalStudents6To8 ?? 0;
+    const rice = inv.riceQtyKg ?? 0;
+
+    totalC15 += c15 * activeFactor;
+    totalC68 += c68 * activeFactor;
+    totalRice += rice * activeFactor;
+    totalAmount += inv.grandTotal * activeFactor;
+
+    return [
+      `#${inv.slNo}`,
+      inv.invoiceDate,
+      inv.billingMonth,
+      inv.buyer.name,
+      inv.vendor.name,
+      c15.toLocaleString("en-IN"),
+      c68.toLocaleString("en-IN"),
+      rice.toFixed(3),
+      formatInrPlain(inv.grandTotal),
+      inv.status,
+      inv.passedAmountNote ?? "",
+    ];
+  });
+
+  autoTable(doc, {
+    startY: 27,
+    margin: { left: margin, right: margin },
+    theme: "grid",
+    styles: {
+      font: "helvetica",
+      fontSize: 8,
+      textColor: [20, 20, 20],
+      cellPadding: 1.8,
+    },
+    headStyles: {
+      fillColor: [5, 150, 105],
+      textColor: [255, 255, 255],
+      fontStyle: "bold",
+      fontSize: 7.5,
+    },
+    columnStyles: {
+      0: { cellWidth: 14 },
+      1: { cellWidth: 21 },
+      2: { cellWidth: 26 },
+      3: { cellWidth: 46 },
+      4: { cellWidth: 42 },
+      5: { cellWidth: 17, halign: "right" },
+      6: { cellWidth: 17, halign: "right" },
+      7: { cellWidth: 18, halign: "right" },
+      8: { cellWidth: 24, halign: "right" },
+      9: { cellWidth: 18, halign: "center" },
+      10: { cellWidth: 30 },
+    },
+    head: [
+      [
+        "Bill #",
+        "Date",
+        "Month",
+        "School",
+        "Supplier",
+        "1-5 Meals",
+        "6-8 Meals",
+        "Rice (kg)",
+        "Amount (Rs.)",
+        "Status",
+        "Note",
+      ],
+    ],
+    body: [
+      ...bodyRows,
+      [
+        { content: "TOTAL", styles: { fontStyle: "bold" } },
+        "",
+        `${invoices.length} bills`,
+        "",
+        "",
+        {
+          content: totalC15.toLocaleString("en-IN"),
+          styles: { fontStyle: "bold", halign: "right" },
+        },
+        {
+          content: totalC68.toLocaleString("en-IN"),
+          styles: { fontStyle: "bold", halign: "right" },
+        },
+        {
+          content: totalRice.toFixed(3),
+          styles: { fontStyle: "bold", halign: "right" },
+        },
+        {
+          content: `Rs. ${formatInrPlain(totalAmount)}`,
+          styles: { fontStyle: "bold", halign: "right" },
+        },
+        "",
+        "",
+      ],
+    ],
+  });
+
+  doc.save(`MDM-Bills-Summary-${new Date().toISOString().slice(0, 10)}.pdf`);
+}
+
+export async function shareInvoiceOnWhatsApp(
+  invoice: Invoice
+): Promise<"shared" | "whatsapp" | "cancelled"> {
+  const summaryLines = [
+    `*PM POSHAN / MDM Tax Bill #${invoice.slNo}*`,
+    `School: ${invoice.buyer.name}`,
+    `Month: ${invoice.billingMonth} (${invoice.periodLabel})`,
+    `Supplier: ${invoice.vendor.name}`,
+    `Total Amount: Rs. ${formatInrPlain(invoice.grandTotal)}`,
+    `Status: ${invoice.status}`,
+  ];
+  const shareText = summaryLines.join("\n");
+
+  if (typeof navigator !== "undefined" && typeof navigator.share === "function") {
+    try {
+      const { doc, filename } = buildInvoicePdfDoc(invoice);
+      const pdfBlob = doc.output("blob");
+      const pdfFile = new File([pdfBlob], filename, {
+        type: "application/pdf",
+      });
+
+      if (
+        typeof navigator.canShare === "function" &&
+        navigator.canShare({ files: [pdfFile] })
+      ) {
+        await navigator.share({
+          title: `MDM Bill #${invoice.slNo} - ${invoice.buyer.name}`,
+          text: shareText,
+          files: [pdfFile],
+        });
+        return "shared";
+      }
+    } catch (err) {
+      if (err instanceof Error && err.name === "AbortError") {
+        return "cancelled";
+      }
+      // Fall through to WhatsApp deep-link below
+    }
+  }
+
+  if (typeof window !== "undefined") {
+    const waUrl = `https://wa.me/?text=${encodeURIComponent(shareText)}`;
+    window.open(waUrl, "_blank", "noopener,noreferrer");
+  }
+  return "whatsapp";
 }
