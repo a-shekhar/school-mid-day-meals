@@ -304,6 +304,19 @@ export default function InvoicesPage() {
                   {t("Fund ₹0", "फंड ₹0")}
                 </span>
               )}
+              {((inv.totalStudents1To5 ?? 0) > 0 &&
+                (inv.totalStudents6To8 ?? 0) === 0) ||
+              inv.periodLabel.includes("Class 1–5") ? (
+                <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded-md bg-sky-50 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300 shrink-0">
+                  {t("1–5", "1–5")}
+                </span>
+              ) : ((inv.totalStudents6To8 ?? 0) > 0 &&
+                  (inv.totalStudents1To5 ?? 0) === 0) ||
+                inv.periodLabel.includes("Class 6–8") ? (
+                <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded-md bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 shrink-0">
+                  {t("6–8", "6–8")}
+                </span>
+              ) : null}
             </div>
 
             <div className="text-xs text-zinc-500 dark:text-zinc-400 mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5">

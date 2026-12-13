@@ -34,8 +34,8 @@ A **mobile-first** web application designed for **School / Block Mid-Day Meal (P
 4. Resolved item rates (`Custom Bill > Vendor Month > Vendor Default > Global Month > Global Master`) + CGST/SGST (`0%` or `5%`) + whole-rupee Round Off yield the exact monthly bill.
 
 ### Case 2: Government Fund (₹) → Balanced Attendance & ₹0 Remainder
-1. Coordinator enters **Sanctioned Amount (₹)** and optional **Class 1–5 / 6–8 Share %** (defaulting to the school's enrollment ratio).
-2. The solver estimates dynamic per-student costs from current norms and item rates, initializes balanced Mon–Sat counts, and runs multi-scale coordinate & weekday-swap search until `Grand Total === round(Target Amount)` (`Remaining Balance = ₹0.00`).
+1. Coordinator enters either a **Single Combined Fund (₹)** with an optional **Class 1–5 / 6–8 Share %**, OR **Separate Class 1–5 & Class 6–8 Funds (₹)** with a choice of **1 Combined Bill** or **2 Separate Bills**.
+2. The solver estimates dynamic per-student costs from current norms and item rates, initializes balanced Mon–Sat counts, and runs multi-scale coordinate & weekday-swap search (including joint refinement for separate budgets) until `Grand Total === round(Target Amount)` (`Remaining Balance = ₹0.00`).
 
 ---
 

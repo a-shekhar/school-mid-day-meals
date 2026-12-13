@@ -37,6 +37,7 @@ import {
   getWeekdayWeightsForMonth,
   resolveItemRates,
   solveAttendanceForBudget,
+  solveAttendanceForSeparateBudgets,
   WEEKDAYS,
 } from "@/lib/billing-engine";
 import {
@@ -45,9 +46,12 @@ import {
   getNextYearMonth,
 } from "@/lib/i18n";
 import type {
+  BudgetAllocationMode,
   CalculationMode,
   Invoice,
+  MdmItem,
   RateSource,
+  SeparateBudgetBillPreference,
   Weekday,
   WeekdayDistributionMode,
 } from "@/types/mdm";
@@ -124,6 +128,95 @@ function formatShortItemLabel(name: string): string {
     .join(" ");
 }
 
+type InvoicePrefillState =
+  | {
+      kind: "SEPARATE_TWO_BILLS";
+      budget1To5: string;
+      budget6To8: string;
+    }
+  | {
+      kind: "COMBINED_BUDGET";
+      budget: string;
+      share15Pct?: number;
+    }
+  | {
+      kind: "ATTENDANCE";
+      students1To5: string;
+      students6To8: string;
+    };
+
+function deriveExcludedItemIds(src: Invoice, masterItems: MdmItem[]): string[] {
+  if (masterItems.length === 0 || src.lines.length === 0) return [];
+  const presentIds = new Set(src.lines.map((l) => l.itemId));
+  return masterItems
+    .filter(
+      (item) =>
+        item.isActive !== false &&
+        !item.isGovtSupplied &&
+        !presentIds.has(item.id)
+    )
+    .map((item) => item.id);
+}
+
+function deriveInvoicePrefill(
+  src: Invoice,
+  allInvoices: Invoice[]
+): InvoicePrefillState | null {
+  if (
+    src.calculationMode === "BUDGET_TO_ATTENDANCE" &&
+    src.targetBudget !== undefined
+  ) {
+    const c15Count = src.totalStudents1To5 ?? 0;
+    const c68Count = src.totalStudents6To8 ?? 0;
+    const is15Only = c15Count > 0 && c68Count === 0;
+    const is68Only = c68Count > 0 && c15Count === 0;
+    const hasClassPeriodTag =
+      src.periodLabel.includes("Class 1–5") ||
+      src.periodLabel.includes("Class 6–8");
+
+    if (hasClassPeriodTag && (is15Only || is68Only)) {
+      const sibling = allInvoices.find(
+        (inv) =>
+          inv.id !== src.id &&
+          inv.buyer.id === src.buyer.id &&
+          inv.yearMonth === src.yearMonth &&
+          inv.status !== "CANCELLED" &&
+          inv.calculationMode === "BUDGET_TO_ATTENDANCE" &&
+          inv.targetBudget !== undefined &&
+          (is15Only
+            ? (inv.totalStudents6To8 ?? 0) > 0 &&
+              (inv.totalStudents1To5 ?? 0) === 0
+            : (inv.totalStudents1To5 ?? 0) > 0 &&
+              (inv.totalStudents6To8 ?? 0) === 0)
+      );
+      return {
+        kind: "SEPARATE_TWO_BILLS",
+        budget1To5: String(is15Only ? src.targetBudget : sibling?.targetBudget ?? 0),
+        budget6To8: String(is68Only ? src.targetBudget : sibling?.targetBudget ?? 0),
+      };
+    }
+
+    return {
+      kind: "COMBINED_BUDGET",
+      budget: String(src.targetBudget),
+      share15Pct: is15Only ? 100 : is68Only ? 0 : undefined,
+    };
+  }
+
+  if (
+    src.totalStudents1To5 !== undefined ||
+    src.totalStudents6To8 !== undefined
+  ) {
+    return {
+      kind: "ATTENDANCE",
+      students1To5: String(src.totalStudents1To5 ?? 0),
+      students6To8: String(src.totalStudents6To8 ?? 0),
+    };
+  }
+
+  return null;
+}
+
 export default function AttendancePage() {
   const router = useRouter();
   const { lang, t, tb } = useLanguage();
@@ -135,6 +228,7 @@ export default function AttendancePage() {
     vendorsLoading,
     createVendor,
     items,
+    itemsLoading,
     itemsError,
     rateOverrides,
     ratesError,
@@ -177,15 +271,26 @@ export default function AttendancePage() {
     null
   );
   const skipNextAttendanceSyncRef = useRef(false);
+  const skipNextShareResetRef = useRef(false);
   const appliedFromInvoiceRef = useRef<string | null>(null);
   const [copiedBannerText, setCopiedBannerText] = useState<string | null>(null);
 
   // Case 2 inputs (Govt sanctioned budget -> zero-balance attendance distribution)
+  const [budgetAllocationMode, setBudgetAllocationMode] =
+    useState<BudgetAllocationMode>("COMBINED");
   const [budgetInput, setBudgetInput] = useState("50000");
   const [customShare15Pct, setCustomShare15Pct] = useState<number | null>(null);
+  const [budget1To5Input, setBudget1To5Input] = useState("25000");
+  const [budget6To8Input, setBudget6To8Input] = useState("15000");
+  const [separateBillPref, setSeparateBillPref] =
+    useState<SeparateBudgetBillPreference>("COMBINED_BILL");
+  const [activeBreakupBillTab, setActiveBreakupBillTab] = useState<
+    "1_5" | "6_8"
+  >("1_5");
 
   // Shared options
   const [includeRiceInBill, setIncludeRiceInBill] = useState(false);
+  const [excludedItemIds, setExcludedItemIds] = useState<string[]>([]);
   const [showWeekdaySplit, setShowWeekdaySplit] = useState(false);
   const [showBreakup, setShowBreakup] = useState(false);
   const [customRates, setCustomRates] = useState<Record<string, number>>({});
@@ -209,7 +314,8 @@ export default function AttendancePage() {
     if (
       fromInvoiceParam &&
       appliedFromInvoiceRef.current !== fromInvoiceParam &&
-      invoices.length > 0
+      invoices.length > 0 &&
+      (!itemsLoading || items.length > 0)
     ) {
       const src = invoices.find((inv) => inv.id === fromInvoiceParam);
       if (src) {
@@ -228,18 +334,26 @@ export default function AttendancePage() {
           setCalcMode(src.calculationMode);
         }
         setIncludeRiceInBill(Boolean(src.includeRiceInBill));
-        if (
-          src.calculationMode === "BUDGET_TO_ATTENDANCE" &&
-          src.targetBudget !== undefined
-        ) {
-          setBudgetInput(String(src.targetBudget));
-        } else if (
-          src.totalStudents1To5 !== undefined ||
-          src.totalStudents6To8 !== undefined
-        ) {
+        setExcludedItemIds(deriveExcludedItemIds(src, items));
+        const prefill = deriveInvoicePrefill(src, invoices);
+        if (prefill?.kind === "SEPARATE_TWO_BILLS") {
+          setBudgetAllocationMode("SEPARATE");
+          setSeparateBillPref("TWO_BILLS");
+          setBudget1To5Input(prefill.budget1To5);
+          setBudget6To8Input(prefill.budget6To8);
+        } else if (prefill?.kind === "COMBINED_BUDGET") {
+          setBudgetAllocationMode("COMBINED");
+          setBudgetInput(prefill.budget);
+          if (prefill.share15Pct !== undefined) {
+            if (schools.some((s) => s.id === src.buyer.id)) {
+              skipNextShareResetRef.current = true;
+            }
+            setCustomShare15Pct(prefill.share15Pct);
+          }
+        } else if (prefill?.kind === "ATTENDANCE") {
           skipNextAttendanceSyncRef.current = true;
-          setStudents1To5Input(String(src.totalStudents1To5 ?? 0));
-          setStudents6To8Input(String(src.totalStudents6To8 ?? 0));
+          setStudents1To5Input(prefill.students1To5);
+          setStudents6To8Input(prefill.students6To8);
         }
         setCopiedBannerText(
           `#${src.slNo} (${src.billingMonth})`
@@ -274,7 +388,7 @@ export default function AttendancePage() {
     if (monthParam && /^\d{4}-\d{2}$/.test(monthParam)) {
       setYearMonth(monthParam);
     }
-  }, [schools, selectedSchoolId, vendors, selectedVendorId, invoices]);
+  }, [schools, selectedSchoolId, vendors, selectedVendorId, invoices, items, itemsLoading]);
 
   const selectedSchool = schools.find((s) => s.id === selectedSchoolId) ?? null;
   const selectedVendor = vendors.find((v) => v.id === selectedVendorId) ?? null;
@@ -363,6 +477,10 @@ export default function AttendancePage() {
 
   // Reset manual class ratio override when switching schools
   useEffect(() => {
+    if (skipNextShareResetRef.current) {
+      skipNextShareResetRef.current = false;
+      return;
+    }
     setCustomShare15Pct(null);
   }, [selectedSchoolId]);
 
@@ -436,11 +554,6 @@ export default function AttendancePage() {
     [riceTargetIds, resolvedRates.rateMap]
   );
 
-  const itemById = useMemo(
-    () => new Map(items.map((item) => [item.id, item])),
-    [items]
-  );
-
   const schoolDefaultShare15Pct = useMemo(() => {
     if (!selectedSchool) return 59;
     const total = selectedSchool.enrolled1To5 + selectedSchool.enrolled6To8;
@@ -474,8 +587,16 @@ export default function AttendancePage() {
       calculateLinesFromWeekdayAttendance(case1WeekdaySplit, norms, items, {
         customRates: resolvedRates.rateMap,
         includeGovtSupplied: includeRiceInBill,
+        excludedItemIds,
       }),
-    [case1WeekdaySplit, norms, items, resolvedRates.rateMap, includeRiceInBill]
+    [
+      case1WeekdaySplit,
+      norms,
+      items,
+      resolvedRates.rateMap,
+      includeRiceInBill,
+      excludedItemIds,
+    ]
   );
 
   const case1Summary = useMemo(
@@ -489,19 +610,30 @@ export default function AttendancePage() {
   );
 
   const targetBudget = Math.max(0, Number(budgetInput) || 0);
+  const targetBudget1To5 = Math.max(0, Number(budget1To5Input) || 0);
+  const targetBudget6To8 = Math.max(0, Number(budget6To8Input) || 0);
+
+  const isCombinedBudgetMode =
+    calcMode === "BUDGET_TO_ATTENDANCE" && budgetAllocationMode === "COMBINED";
+  const isSeparateBudgetMode =
+    calcMode === "BUDGET_TO_ATTENDANCE" && budgetAllocationMode === "SEPARATE";
+  const isTwoSeparateBills =
+    isSeparateBudgetMode && separateBillPref === "TWO_BILLS";
 
   const case2Result = useMemo(
     () =>
       solveAttendanceForBudget({
-        targetAmount: targetBudget,
+        targetAmount: isCombinedBudgetMode ? targetBudget : 0,
         share1To5: activeShare15Pct / 100,
         dayWeights,
         norms,
         items,
         customRates: resolvedRates.rateMap,
         includeGovtSupplied: includeRiceInBill,
+        excludedItemIds,
       }),
     [
+      isCombinedBudgetMode,
       targetBudget,
       activeShare15Pct,
       dayWeights,
@@ -509,33 +641,149 @@ export default function AttendancePage() {
       items,
       resolvedRates.rateMap,
       includeRiceInBill,
+      excludedItemIds,
     ]
   );
 
+  const separateBudgetResult = useMemo(
+    () =>
+      solveAttendanceForSeparateBudgets({
+        budget1To5: isSeparateBudgetMode ? targetBudget1To5 : 0,
+        budget6To8: isSeparateBudgetMode ? targetBudget6To8 : 0,
+        dayWeights,
+        norms,
+        items,
+        customRates: resolvedRates.rateMap,
+        includeGovtSupplied: includeRiceInBill,
+        excludedItemIds,
+      }),
+    [
+      isSeparateBudgetMode,
+      targetBudget1To5,
+      targetBudget6To8,
+      dayWeights,
+      norms,
+      items,
+      resolvedRates.rateMap,
+      includeRiceInBill,
+      excludedItemIds,
+    ]
+  );
+
+  const sepBill15 = separateBudgetResult.class1To5Only;
+  const sepBill68 = separateBudgetResult.class6To8Only;
+  const sepCombined = separateBudgetResult.combined;
+  const hasSepBill15 = sepBill15.summary.grandTotal > 0;
+  const hasSepBill68 = sepBill68.summary.grandTotal > 0;
+  const separateBillsCount = (hasSepBill15 ? 1 : 0) + (hasSepBill68 ? 1 : 0);
+
+  const effectiveBreakupTab: "1_5" | "6_8" =
+    activeBreakupBillTab === "1_5"
+      ? hasSepBill15 || !hasSepBill68
+        ? "1_5"
+        : "6_8"
+      : hasSepBill68 || !hasSepBill15
+      ? "6_8"
+      : "1_5";
+
+  const twoBillsWeekdaySplit = useMemo(() => {
+    const out = { ...sepBill15.weekdayCounts };
+    for (const wd of WEEKDAYS) {
+      out[wd] = {
+        c15: sepBill15.weekdayCounts[wd].c15,
+        c68: sepBill68.weekdayCounts[wd].c68,
+      };
+    }
+    return out;
+  }, [sepBill15.weekdayCounts, sepBill68.weekdayCounts]);
+
   const activeLines =
-    calcMode === "ATTENDANCE_TO_BILL" ? case1Lines : case2Result.lines;
+    calcMode === "ATTENDANCE_TO_BILL"
+      ? case1Lines
+      : isSeparateBudgetMode
+      ? isTwoSeparateBills
+        ? effectiveBreakupTab === "1_5"
+          ? sepBill15.lines
+          : sepBill68.lines
+        : sepCombined.lines
+      : case2Result.lines;
+
   const activeSummary =
-    calcMode === "ATTENDANCE_TO_BILL" ? case1Summary : case2Result.summary;
+    calcMode === "ATTENDANCE_TO_BILL"
+      ? case1Summary
+      : isSeparateBudgetMode
+      ? isTwoSeparateBills
+        ? {
+            subtotal: Number(
+              (sepBill15.summary.subtotal + sepBill68.summary.subtotal).toFixed(2)
+            ),
+            totalTax: Number(
+              (sepBill15.summary.totalTax + sepBill68.summary.totalTax).toFixed(2)
+            ),
+            grandTotal: Number(
+              (
+                sepBill15.summary.grandTotal + sepBill68.summary.grandTotal
+              ).toFixed(2)
+            ),
+          }
+        : sepCombined.summary
+      : case2Result.summary;
+
   const activeWeekdaySplit =
     calcMode === "ATTENDANCE_TO_BILL"
       ? case1WeekdaySplit
+      : isSeparateBudgetMode
+      ? isTwoSeparateBills
+        ? twoBillsWeekdaySplit
+        : sepCombined.weekdayCounts
       : case2Result.weekdayCounts;
+
   const activeStudents1To5 =
     calcMode === "ATTENDANCE_TO_BILL"
       ? case1Students1To5
+      : isSeparateBudgetMode
+      ? isTwoSeparateBills
+        ? sepBill15.total1To5
+        : sepCombined.total1To5
       : case2Result.total1To5;
+
   const activeStudents6To8 =
     calcMode === "ATTENDANCE_TO_BILL"
       ? case1Students6To8
+      : isSeparateBudgetMode
+      ? isTwoSeparateBills
+        ? sepBill68.total6To8
+        : sepCombined.total6To8
       : case2Result.total6To8;
+
   const activeRiceQtyKg =
     calcMode === "ATTENDANCE_TO_BILL"
       ? case1RiceQtyKg
+      : isSeparateBudgetMode
+      ? isTwoSeparateBills
+        ? Number((sepBill15.riceQtyKg + sepBill68.riceQtyKg).toFixed(3))
+        : sepCombined.riceQtyKg
       : case2Result.riceQtyKg;
 
-  const totalKgs = activeLines
-    .filter((l) => l.unit === "KGS")
-    .reduce((sum, l) => sum + l.qty, 0);
+  const totalKgs = isTwoSeparateBills
+    ? [...sepBill15.lines, ...sepBill68.lines]
+        .filter((l) => l.unit === "KGS")
+        .reduce((sum, l) => sum + l.qty, 0)
+    : activeLines
+        .filter((l) => l.unit === "KGS")
+        .reduce((sum, l) => sum + l.qty, 0);
+
+  const separateOverallRemaining = isTwoSeparateBills
+    ? Number(
+        (sepBill15.remainingBalance + sepBill68.remainingBalance).toFixed(2)
+      )
+    : sepCombined.remainingBalance;
+
+  const separateAllZero = isTwoSeparateBills
+    ? sepBill15.remainingBalance === 0 && sepBill68.remainingBalance === 0
+    : sepCombined.remainingBalance === 0 &&
+      sepCombined.class1To5.remainingBalance === 0 &&
+      sepCombined.class6To8.remainingBalance === 0;
 
   async function persistAttendance(
     schoolId: string,
@@ -611,17 +859,22 @@ export default function AttendancePage() {
       setCalcMode(prev.calculationMode);
     }
     setIncludeRiceInBill(Boolean(prev.includeRiceInBill));
-    if (
-      prev.calculationMode === "BUDGET_TO_ATTENDANCE" &&
-      prev.targetBudget !== undefined
-    ) {
-      setBudgetInput(String(prev.targetBudget));
-    } else if (
-      prev.totalStudents1To5 !== undefined ||
-      prev.totalStudents6To8 !== undefined
-    ) {
-      setStudents1To5Input(String(prev.totalStudents1To5 ?? 0));
-      setStudents6To8Input(String(prev.totalStudents6To8 ?? 0));
+    setExcludedItemIds(deriveExcludedItemIds(prev, items));
+    const prefill = deriveInvoicePrefill(prev, invoices);
+    if (prefill?.kind === "SEPARATE_TWO_BILLS") {
+      setBudgetAllocationMode("SEPARATE");
+      setSeparateBillPref("TWO_BILLS");
+      setBudget1To5Input(prefill.budget1To5);
+      setBudget6To8Input(prefill.budget6To8);
+    } else if (prefill?.kind === "COMBINED_BUDGET") {
+      setBudgetAllocationMode("COMBINED");
+      setBudgetInput(prefill.budget);
+      if (prefill.share15Pct !== undefined) {
+        setCustomShare15Pct(prefill.share15Pct);
+      }
+    } else if (prefill?.kind === "ATTENDANCE") {
+      setStudents1To5Input(prefill.students1To5);
+      setStudents6To8Input(prefill.students6To8);
     }
     setCopiedBannerText(`#${prev.slNo} (${prev.billingMonth})`);
   }
@@ -648,7 +901,81 @@ export default function AttendancePage() {
       }
 
       const billingMonth = formatBillingMonthLabel(yearMonth);
-      const periodLabel = getMonthPeriodLabel(yearMonth);
+      const basePeriodLabel = getMonthPeriodLabel(yearMonth);
+
+      if (isTwoSeparateBills) {
+        const createdBills: Invoice[] = [];
+        try {
+          if (hasSepBill15) {
+            const bill15 = await createInvoice({
+              vendorId: selectedVendor.id,
+              schoolId: selectedSchool.id,
+              yearMonth,
+              invoiceDate,
+              billingMonth,
+              periodLabel: `${basePeriodLabel} (Class 1–5)`,
+              status: targetStatus,
+              lines: sepBill15.lines,
+              calculationMode: "BUDGET_TO_ATTENDANCE",
+              targetBudget: sepBill15.targetAmount,
+              remainingBalance: sepBill15.remainingBalance,
+              totalStudents1To5: sepBill15.total1To5,
+              totalStudents6To8: 0,
+              riceQtyKg: sepBill15.riceQtyKg,
+              includeRiceInBill,
+              weekdaySplit: sepBill15.weekdayCounts,
+            });
+            createdBills.push(bill15);
+          }
+
+          if (hasSepBill68) {
+            const bill68 = await createInvoice({
+              vendorId: selectedVendor.id,
+              schoolId: selectedSchool.id,
+              yearMonth,
+              invoiceDate,
+              billingMonth,
+              periodLabel: `${basePeriodLabel} (Class 6–8)`,
+              status: targetStatus,
+              lines: sepBill68.lines,
+              calculationMode: "BUDGET_TO_ATTENDANCE",
+              targetBudget: sepBill68.targetAmount,
+              remainingBalance: sepBill68.remainingBalance,
+              totalStudents1To5: 0,
+              totalStudents6To8: sepBill68.total6To8,
+              riceQtyKg: sepBill68.riceQtyKg,
+              includeRiceInBill,
+              weekdaySplit: sepBill68.weekdayCounts,
+            });
+            createdBills.push(bill68);
+          }
+        } catch (err) {
+          if (createdBills.length === 1) {
+            const first = createdBills[0];
+            const detail = err instanceof Error ? err.message : "";
+            throw new Error(
+              t(
+                `Class 1–5 Bill #${first.slNo} was saved, but Class 6–8 Bill failed: ${detail}`,
+                `कक्षा 1–5 का बिल #${first.slNo} सेव हो गया, लेकिन कक्षा 6–8 का बिल सेव नहीं हो सका: ${detail}`
+              )
+            );
+          }
+          throw err;
+        }
+
+        if (createdBills.length === 2) {
+          router.push(
+            `/invoices/${createdBills[0].id}?paired=${createdBills[1].id}`
+          );
+          return;
+        }
+        if (createdBills.length === 1) {
+          router.push(`/invoices/${createdBills[0].id}`);
+          return;
+        }
+        setCreatingInvoice(false);
+        return;
+      }
 
       const created = await createInvoice({
         vendorId: selectedVendor.id,
@@ -656,16 +983,20 @@ export default function AttendancePage() {
         yearMonth,
         invoiceDate,
         billingMonth,
-        periodLabel,
+        periodLabel: basePeriodLabel,
         status: targetStatus,
         lines: activeLines,
         calculationMode: calcMode,
-        targetBudget:
-          calcMode === "BUDGET_TO_ATTENDANCE" ? targetBudget : undefined,
-        remainingBalance:
-          calcMode === "BUDGET_TO_ATTENDANCE"
-            ? case2Result.remainingBalance
-            : undefined,
+        targetBudget: isSeparateBudgetMode
+          ? sepCombined.targetTotalBudget
+          : calcMode === "BUDGET_TO_ATTENDANCE"
+          ? targetBudget
+          : undefined,
+        remainingBalance: isSeparateBudgetMode
+          ? sepCombined.remainingBalance
+          : calcMode === "BUDGET_TO_ATTENDANCE"
+          ? case2Result.remainingBalance
+          : undefined,
         totalStudents1To5: activeStudents1To5,
         totalStudents6To8: activeStudents6To8,
         riceQtyKg: activeRiceQtyKg,
@@ -682,6 +1013,29 @@ export default function AttendancePage() {
       setCreatingInvoice(false);
     }
   }
+
+  function toggleBillItemIncluded(item: MdmItem) {
+    if (item.isGovtSupplied) {
+      setIncludeRiceInBill((prev) => !prev);
+      return;
+    }
+    setExcludedItemIds((prev) =>
+      prev.includes(item.id)
+        ? prev.filter((id) => id !== item.id)
+        : [...prev, item.id]
+    );
+  }
+
+  const excludedItemSet = useMemo(
+    () => new Set(excludedItemIds),
+    [excludedItemIds]
+  );
+  const activeLineByItemId = useMemo(
+    () => new Map(activeLines.map((line) => [line.itemId, line])),
+    [activeLines]
+  );
+  const includedItemsCount = activeLines.length;
+  const totalBillableItemsCount = items.length;
 
   async function handleSaveBillRatesToCard() {
     const entries = Object.entries(customRates);
@@ -1179,13 +1533,24 @@ export default function AttendancePage() {
             </div>
             <div
               className={`inline-flex items-center gap-1.5 text-xs font-semibold px-2.5 py-1 rounded-lg ${
-                case2Result.remainingBalance === 0
+                (
+                  isSeparateBudgetMode
+                    ? separateAllZero
+                    : case2Result.remainingBalance === 0
+                )
                   ? "bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-400"
                   : "bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300"
               }`}
             >
               <CheckCircle2 className="w-3.5 h-3.5" />
-              {case2Result.remainingBalance === 0
+              {isSeparateBudgetMode
+                ? separateAllZero
+                  ? t("Both 1–5 & 6–8: ₹0 Match", "1–5 और 6–8 दोनों: ₹0 मिलान")
+                  : `₹${formatInrCurrency(separateOverallRemaining)} ${t(
+                      "left",
+                      "शेष"
+                    )}`
+                : case2Result.remainingBalance === 0
                 ? t("Exact ₹0 Match", "पूरा ₹0 मिलान")
                 : `₹${formatInrCurrency(case2Result.remainingBalance)} ${t(
                     "left",
@@ -1194,125 +1559,420 @@ export default function AttendancePage() {
             </div>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-950/60 p-3.5 space-y-2 focus-within:border-emerald-500 transition-colors">
-              <label className="block">
-                <span className="block text-xs font-semibold text-zinc-600 dark:text-zinc-300">
-                  {t("Sanctioned Fund Amount (₹)", "सरकारी फंड राशि (₹)")}
-                </span>
-                <div className="mt-1 flex items-center gap-1">
-                  <span className="text-xl font-bold text-zinc-400">₹</span>
+          {/* Single Total Fund vs Separate 1-5 & 6-8 Funds Toggle */}
+          <div className="inline-flex flex-wrap bg-zinc-100 dark:bg-zinc-800/80 p-1 rounded-xl gap-1">
+            <button
+              type="button"
+              onClick={() => setBudgetAllocationMode("COMBINED")}
+              className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer ${
+                budgetAllocationMode === "COMBINED"
+                  ? "bg-white dark:bg-zinc-900 text-zinc-950 dark:text-zinc-50 shadow-xs"
+                  : "text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-200"
+              }`}
+            >
+              {t("Single Total Fund (₹)", "कुल एक फंड (₹)")}
+            </button>
+            <button
+              type="button"
+              onClick={() => setBudgetAllocationMode("SEPARATE")}
+              className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer ${
+                budgetAllocationMode === "SEPARATE"
+                  ? "bg-white dark:bg-zinc-900 text-zinc-950 dark:text-zinc-50 shadow-xs"
+                  : "text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-200"
+              }`}
+            >
+              {t("Separate 1–5 & 6–8 Funds (₹)", "1–5 और 6–8 अलग फंड (₹)")}
+            </button>
+          </div>
+
+          {budgetAllocationMode === "COMBINED" ? (
+            <>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-950/60 p-3.5 space-y-2 focus-within:border-emerald-500 transition-colors">
+                  <label className="block">
+                    <span className="block text-xs font-semibold text-zinc-600 dark:text-zinc-300">
+                      {t("Sanctioned Fund Amount (₹)", "सरकारी फंड राशि (₹)")}
+                    </span>
+                    <div className="mt-1 flex items-center gap-1">
+                      <span className="text-xl font-bold text-zinc-400">₹</span>
+                      <input
+                        type="number"
+                        inputMode="numeric"
+                        min={0}
+                        value={budgetInput}
+                        onChange={(e) =>
+                          setBudgetInput(
+                            e.target.value === ""
+                              ? ""
+                              : String(Math.max(0, Number(e.target.value) || 0))
+                          )
+                        }
+                        placeholder="50000"
+                        className="w-full bg-transparent text-2xl font-extrabold font-mono-num text-zinc-950 dark:text-zinc-50 focus:outline-none"
+                      />
+                    </div>
+                  </label>
+
+                  <div className="flex flex-wrap gap-1.5">
+                    {BUDGET_PRESETS.map((amt) => (
+                      <button
+                        key={amt}
+                        type="button"
+                        onClick={() => setBudgetInput(String(amt))}
+                        className="text-xs font-semibold font-mono-num px-2.5 py-1 rounded-lg bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-700 text-zinc-700 dark:text-zinc-300 hover:border-emerald-500 cursor-pointer"
+                      >
+                        ₹{amt.toLocaleString("en-IN")}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-950/60 p-3.5 space-y-2">
+                  <div className="flex items-center justify-between text-xs font-semibold text-zinc-600 dark:text-zinc-300">
+                    <span>{t("Class Split", "कक्षा अनुपात")}</span>
+                    <span className="font-mono-num text-zinc-800 dark:text-zinc-200">
+                      1–5: {activeShare15Pct}% • 6–8: {100 - activeShare15Pct}%
+                    </span>
+                  </div>
                   <input
-                    type="number"
-                    inputMode="numeric"
+                    type="range"
                     min={0}
-                    value={budgetInput}
-                    onChange={(e) =>
-                      setBudgetInput(
-                        e.target.value === ""
-                          ? ""
-                          : String(Math.max(0, Number(e.target.value) || 0))
-                      )
-                    }
-                    placeholder="50000"
-                    className="w-full bg-transparent text-2xl font-extrabold font-mono-num text-zinc-950 dark:text-zinc-50 focus:outline-none"
+                    max={100}
+                    value={activeShare15Pct}
+                    onChange={(e) => setCustomShare15Pct(Number(e.target.value))}
+                    aria-label={t(
+                      "Class 1 to 5 share percentage",
+                      "कक्षा 1 से 5 प्रतिशत"
+                    )}
+                    className="w-full accent-emerald-600 cursor-pointer"
                   />
-                </div>
-              </label>
-
-              <div className="flex flex-wrap gap-1.5">
-                {BUDGET_PRESETS.map((amt) => (
-                  <button
-                    key={amt}
-                    type="button"
-                    onClick={() => setBudgetInput(String(amt))}
-                    className="text-xs font-semibold font-mono-num px-2.5 py-1 rounded-lg bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-700 text-zinc-700 dark:text-zinc-300 hover:border-emerald-500 cursor-pointer"
-                  >
-                    ₹{amt.toLocaleString("en-IN")}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-950/60 p-3.5 space-y-2">
-              <div className="flex items-center justify-between text-xs font-semibold text-zinc-600 dark:text-zinc-300">
-                <span>{t("Class Split", "कक्षा अनुपात")}</span>
-                <span className="font-mono-num text-zinc-800 dark:text-zinc-200">
-                  1–5: {activeShare15Pct}% • 6–8: {100 - activeShare15Pct}%
-                </span>
-              </div>
-              <input
-                type="range"
-                min={0}
-                max={100}
-                value={activeShare15Pct}
-                onChange={(e) => setCustomShare15Pct(Number(e.target.value))}
-                aria-label={t(
-                  "Class 1 to 5 share percentage",
-                  "कक्षा 1 से 5 प्रतिशत"
-                )}
-                className="w-full accent-emerald-600 cursor-pointer"
-              />
-              <div className="flex flex-wrap items-center justify-between gap-1 text-xs">
-                <button
-                  type="button"
-                  onClick={() => setCustomShare15Pct(null)}
-                  className="font-semibold text-emerald-700 dark:text-emerald-400 hover:underline cursor-pointer"
-                >
-                  {t("School Ratio", "विद्यालय अनुपात")} (
-                  {schoolDefaultShare15Pct}%)
-                </button>
-                <div className="flex gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => setCustomShare15Pct(100)}
-                    className="px-2 py-0.5 rounded bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300 cursor-pointer"
-                  >
-                    {t("1–5 Only", "केवल 1–5")}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setCustomShare15Pct(50)}
-                    className="px-2 py-0.5 rounded bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300 cursor-pointer"
-                  >
-                    50 / 50
-                  </button>
+                  <div className="flex flex-wrap items-center justify-between gap-1 text-xs">
+                    <button
+                      type="button"
+                      onClick={() => setCustomShare15Pct(null)}
+                      className="font-semibold text-emerald-700 dark:text-emerald-400 hover:underline cursor-pointer"
+                    >
+                      {t("School Ratio", "विद्यालय अनुपात")} (
+                      {schoolDefaultShare15Pct}%)
+                    </button>
+                    <div className="flex flex-wrap gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setCustomShare15Pct(100)}
+                        className="px-2 py-0.5 rounded bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300 cursor-pointer"
+                      >
+                        {t("1–5 Only", "केवल 1–5")}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setCustomShare15Pct(50)}
+                        className="px-2 py-0.5 rounded bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300 cursor-pointer"
+                      >
+                        50 / 50
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setCustomShare15Pct(0)}
+                        className="px-2 py-0.5 rounded bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300 cursor-pointer"
+                      >
+                        {t("6–8 Only", "केवल 6–8")}
+                      </button>
+                    </div>
+                  </div>
                 </div>
               </div>
-            </div>
-          </div>
 
-          {/* Solved Attendance Output */}
-          <div className="grid grid-cols-3 gap-2.5 pt-1">
-            <div className="rounded-xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200/70 dark:border-emerald-900/50 p-3">
-              <div className="text-xs font-medium text-emerald-800 dark:text-emerald-300">
-                {t("Class 1–5 Meals", "कक्षा 1–5")}
-              </div>
-              <div className="text-lg sm:text-xl font-extrabold font-mono-num text-emerald-950 dark:text-emerald-100 mt-0.5">
-                {case2Result.total1To5.toLocaleString("en-IN")}
-              </div>
-            </div>
+              {/* Solved Attendance Output */}
+              <div className="grid grid-cols-3 gap-2.5 pt-1">
+                <div className="rounded-xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200/70 dark:border-emerald-900/50 p-3">
+                  <div className="text-xs font-medium text-emerald-800 dark:text-emerald-300">
+                    {t("Class 1–5 Meals", "कक्षा 1–5")}
+                  </div>
+                  <div className="text-lg sm:text-xl font-extrabold font-mono-num text-emerald-950 dark:text-emerald-100 mt-0.5">
+                    {case2Result.total1To5.toLocaleString("en-IN")}
+                  </div>
+                </div>
 
-            <div className="rounded-xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200/70 dark:border-emerald-900/50 p-3">
-              <div className="text-xs font-medium text-emerald-800 dark:text-emerald-300">
-                {t("Class 6–8 Meals", "कक्षा 6–8")}
-              </div>
-              <div className="text-lg sm:text-xl font-extrabold font-mono-num text-emerald-950 dark:text-emerald-100 mt-0.5">
-                {case2Result.total6To8.toLocaleString("en-IN")}
-              </div>
-            </div>
+                <div className="rounded-xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200/70 dark:border-emerald-900/50 p-3">
+                  <div className="text-xs font-medium text-emerald-800 dark:text-emerald-300">
+                    {t("Class 6–8 Meals", "कक्षा 6–8")}
+                  </div>
+                  <div className="text-lg sm:text-xl font-extrabold font-mono-num text-emerald-950 dark:text-emerald-100 mt-0.5">
+                    {case2Result.total6To8.toLocaleString("en-IN")}
+                  </div>
+                </div>
 
-            <div className="rounded-xl bg-zinc-50 dark:bg-zinc-950/60 border border-zinc-200/80 dark:border-zinc-800 p-3">
-              <div className="text-xs font-medium text-zinc-500 dark:text-zinc-400">
-                {t("Total Meals", "कुल भोजन")}
+                <div className="rounded-xl bg-zinc-50 dark:bg-zinc-950/60 border border-zinc-200/80 dark:border-zinc-800 p-3">
+                  <div className="text-xs font-medium text-zinc-500 dark:text-zinc-400">
+                    {t("Total Meals", "कुल भोजन")}
+                  </div>
+                  <div className="text-lg sm:text-xl font-extrabold font-mono-num text-zinc-950 dark:text-zinc-50 mt-0.5">
+                    {(
+                      case2Result.total1To5 + case2Result.total6To8
+                    ).toLocaleString("en-IN")}
+                  </div>
+                </div>
               </div>
-              <div className="text-lg sm:text-xl font-extrabold font-mono-num text-zinc-950 dark:text-zinc-50 mt-0.5">
-                {(
-                  case2Result.total1To5 + case2Result.total6To8
-                ).toLocaleString("en-IN")}
+            </>
+          ) : (
+            <>
+              {/* Separate Class 1-5 & Class 6-8 Budget Inputs */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-950/60 p-3.5 space-y-2 focus-within:border-emerald-500 transition-colors">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-zinc-600 dark:text-zinc-300">
+                      {t("Class 1–5 Fund (₹)", "कक्षा 1–5 फंड (₹)")}
+                    </span>
+                    <span
+                      className={`text-[11px] font-semibold font-mono-num px-2 py-0.5 rounded-md ${
+                        (isTwoSeparateBills
+                          ? sepBill15.remainingBalance
+                          : sepCombined.class1To5.remainingBalance) === 0
+                          ? "bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-400"
+                          : "bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300"
+                      }`}
+                    >
+                      {(isTwoSeparateBills
+                        ? sepBill15.remainingBalance
+                        : sepCombined.class1To5.remainingBalance) === 0
+                        ? t("₹0 left", "₹0 शेष")
+                        : `₹${formatInrCurrency(
+                            isTwoSeparateBills
+                              ? sepBill15.remainingBalance
+                              : sepCombined.class1To5.remainingBalance
+                          )} ${t("left", "शेष")}`}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1">
+                    <span className="text-xl font-bold text-zinc-400">₹</span>
+                    <input
+                      type="number"
+                      inputMode="numeric"
+                      min={0}
+                      value={budget1To5Input}
+                      onChange={(e) =>
+                        setBudget1To5Input(
+                          e.target.value === ""
+                            ? ""
+                            : String(Math.max(0, Number(e.target.value) || 0))
+                        )
+                      }
+                      placeholder="25000"
+                      aria-label={t("Class 1–5 Fund (₹)", "कक्षा 1–5 फंड (₹)")}
+                      className="w-full bg-transparent text-2xl font-extrabold font-mono-num text-zinc-950 dark:text-zinc-50 focus:outline-none"
+                    />
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {[0, 10000, 25000, 50000].map((amt) => (
+                      <button
+                        key={amt}
+                        type="button"
+                        onClick={() => setBudget1To5Input(String(amt))}
+                        className="text-xs font-semibold font-mono-num px-2 py-0.5 rounded-lg bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-700 text-zinc-700 dark:text-zinc-300 hover:border-emerald-500 cursor-pointer"
+                      >
+                        ₹{amt.toLocaleString("en-IN")}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-950/60 p-3.5 space-y-2 focus-within:border-emerald-500 transition-colors">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-zinc-600 dark:text-zinc-300">
+                      {t("Class 6–8 Fund (₹)", "कक्षा 6–8 फंड (₹)")}
+                    </span>
+                    <span
+                      className={`text-[11px] font-semibold font-mono-num px-2 py-0.5 rounded-md ${
+                        (isTwoSeparateBills
+                          ? sepBill68.remainingBalance
+                          : sepCombined.class6To8.remainingBalance) === 0
+                          ? "bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-400"
+                          : "bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300"
+                      }`}
+                    >
+                      {(isTwoSeparateBills
+                        ? sepBill68.remainingBalance
+                        : sepCombined.class6To8.remainingBalance) === 0
+                        ? t("₹0 left", "₹0 शेष")
+                        : `₹${formatInrCurrency(
+                            isTwoSeparateBills
+                              ? sepBill68.remainingBalance
+                              : sepCombined.class6To8.remainingBalance
+                          )} ${t("left", "शेष")}`}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1">
+                    <span className="text-xl font-bold text-zinc-400">₹</span>
+                    <input
+                      type="number"
+                      inputMode="numeric"
+                      min={0}
+                      value={budget6To8Input}
+                      onChange={(e) =>
+                        setBudget6To8Input(
+                          e.target.value === ""
+                            ? ""
+                            : String(Math.max(0, Number(e.target.value) || 0))
+                        )
+                      }
+                      placeholder="15000"
+                      aria-label={t("Class 6–8 Fund (₹)", "कक्षा 6–8 फंड (₹)")}
+                      className="w-full bg-transparent text-2xl font-extrabold font-mono-num text-zinc-950 dark:text-zinc-50 focus:outline-none"
+                    />
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {[0, 10000, 25000, 50000].map((amt) => (
+                      <button
+                        key={amt}
+                        type="button"
+                        onClick={() => setBudget6To8Input(String(amt))}
+                        className="text-xs font-semibold font-mono-num px-2 py-0.5 rounded-lg bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-700 text-zinc-700 dark:text-zinc-300 hover:border-emerald-500 cursor-pointer"
+                      >
+                        ₹{amt.toLocaleString("en-IN")}
+                      </button>
+                    ))}
+                  </div>
+                </div>
               </div>
-            </div>
-          </div>
+
+              {/* Output Format Choice: 1 Combined Bill vs 2 Separate Bills */}
+              <div className="space-y-1.5">
+                <div className="text-xs font-semibold text-zinc-600 dark:text-zinc-300">
+                  {t("Bill Output Format", "बिल किस तरह बनाएं?")}
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setSeparateBillPref("COMBINED_BILL")}
+                    className={`text-left rounded-xl border p-3 transition cursor-pointer ${
+                      separateBillPref === "COMBINED_BILL"
+                        ? "border-emerald-500 bg-emerald-50/70 dark:bg-emerald-950/30"
+                        : "border-zinc-200 dark:border-zinc-800 bg-zinc-50/60 dark:bg-zinc-950/40 hover:bg-zinc-100/70 dark:hover:bg-zinc-800/40"
+                    }`}
+                  >
+                    <div className="text-xs font-bold text-zinc-950 dark:text-zinc-50">
+                      {t("1 Combined Bill", "1 संयुक्त बिल")}
+                    </div>
+                    <div className="text-[11px] text-zinc-500 dark:text-zinc-400 mt-0.5">
+                      {t(
+                        "Single Tax Invoice totaling 1–5 + 6–8 (both budgets hit ₹0)",
+                        "1–5 और 6–8 को मिलाकर 1 टैक्स बिल (दोनों फंड ₹0)"
+                      )}
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setSeparateBillPref("TWO_BILLS")}
+                    className={`text-left rounded-xl border p-3 transition cursor-pointer ${
+                      separateBillPref === "TWO_BILLS"
+                        ? "border-emerald-500 bg-emerald-50/70 dark:bg-emerald-950/30"
+                        : "border-zinc-200 dark:border-zinc-800 bg-zinc-50/60 dark:bg-zinc-950/40 hover:bg-zinc-100/70 dark:hover:bg-zinc-800/40"
+                    }`}
+                  >
+                    <div className="text-xs font-bold text-zinc-950 dark:text-zinc-50">
+                      {t("2 Separate Bills (1–5 & 6–8)", "2 अलग-अलग बिल (1–5 व 6–8)")}
+                    </div>
+                    <div className="text-[11px] text-zinc-500 dark:text-zinc-400 mt-0.5">
+                      {t(
+                        "Two Tax Invoices labeled Class 1–5 & Class 6–8 in Billing Period",
+                        "कक्षा 1–5 और कक्षा 6–8 के नाम से 2 अलग PDF बिल"
+                      )}
+                    </div>
+                  </button>
+                </div>
+              </div>
+
+              {/* Solved Output Cards */}
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 pt-1">
+                <div className="rounded-xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200/70 dark:border-emerald-900/50 p-3">
+                  <div className="flex items-center justify-between text-xs font-medium text-emerald-800 dark:text-emerald-300">
+                    <span>{t("Class 1–5", "कक्षा 1–5")}</span>
+                    <span className="font-mono-num font-bold">
+                      ₹
+                      {formatInrCurrency(
+                        isTwoSeparateBills
+                          ? sepBill15.summary.grandTotal
+                          : sepCombined.class1To5.summary.grandTotal
+                      )}
+                    </span>
+                  </div>
+                  <div className="text-lg sm:text-xl font-extrabold font-mono-num text-emerald-950 dark:text-emerald-100 mt-0.5">
+                    {(isTwoSeparateBills
+                      ? sepBill15.total1To5
+                      : sepCombined.total1To5
+                    ).toLocaleString("en-IN")}{" "}
+                    <span className="text-xs font-semibold text-emerald-700 dark:text-emerald-300">
+                      {t("meals", "भोजन")}
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-emerald-700/80 dark:text-emerald-400/80 font-mono-num mt-0.5">
+                    {t("Rice", "चावल")}:{" "}
+                    {(isTwoSeparateBills
+                      ? sepBill15.riceQtyKg
+                      : sepCombined.class1To5.riceQtyKg
+                    ).toFixed(3)}{" "}
+                    kg
+                  </div>
+                </div>
+
+                <div className="rounded-xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200/70 dark:border-emerald-900/50 p-3">
+                  <div className="flex items-center justify-between text-xs font-medium text-emerald-800 dark:text-emerald-300">
+                    <span>{t("Class 6–8", "कक्षा 6–8")}</span>
+                    <span className="font-mono-num font-bold">
+                      ₹
+                      {formatInrCurrency(
+                        isTwoSeparateBills
+                          ? sepBill68.summary.grandTotal
+                          : sepCombined.class6To8.summary.grandTotal
+                      )}
+                    </span>
+                  </div>
+                  <div className="text-lg sm:text-xl font-extrabold font-mono-num text-emerald-950 dark:text-emerald-100 mt-0.5">
+                    {(isTwoSeparateBills
+                      ? sepBill68.total6To8
+                      : sepCombined.total6To8
+                    ).toLocaleString("en-IN")}{" "}
+                    <span className="text-xs font-semibold text-emerald-700 dark:text-emerald-300">
+                      {t("meals", "भोजन")}
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-emerald-700/80 dark:text-emerald-400/80 font-mono-num mt-0.5">
+                    {t("Rice", "चावल")}:{" "}
+                    {(isTwoSeparateBills
+                      ? sepBill68.riceQtyKg
+                      : sepCombined.class6To8.riceQtyKg
+                    ).toFixed(3)}{" "}
+                    kg
+                  </div>
+                </div>
+
+                <div className="rounded-xl bg-zinc-50 dark:bg-zinc-950/60 border border-zinc-200/80 dark:border-zinc-800 p-3">
+                  <div className="flex items-center justify-between text-xs font-medium text-zinc-500 dark:text-zinc-400">
+                    <span>{t("Total (Both)", "कुल योग")}</span>
+                    <span className="font-mono-num font-bold text-zinc-800 dark:text-zinc-200">
+                      ₹{formatInrCurrency(activeSummary.grandTotal)}
+                    </span>
+                  </div>
+                  <div className="text-lg sm:text-xl font-extrabold font-mono-num text-zinc-950 dark:text-zinc-50 mt-0.5">
+                    {(activeStudents1To5 + activeStudents6To8).toLocaleString(
+                      "en-IN"
+                    )}{" "}
+                    <span className="text-xs font-semibold text-zinc-500 dark:text-zinc-400">
+                      {t("meals", "भोजन")}
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-zinc-500 dark:text-zinc-400 font-mono-num mt-0.5">
+                    {separateOverallRemaining === 0
+                      ? t("Remaining: ₹0.00", "शेष: ₹0.00")
+                      : `${t("Remaining:", "शेष:")} ₹${formatInrCurrency(
+                          separateOverallRemaining
+                        )}`}
+                  </div>
+                </div>
+              </div>
+            </>
+          )}
 
           <div className="flex justify-end pt-1 border-t border-zinc-100 dark:border-zinc-800 text-xs">
             <button
@@ -1455,7 +2115,7 @@ export default function AttendancePage() {
                     "सरकार द्वारा निःशुल्क मिलता है"
                   )}
             </div>
-            {includeRiceInBill && hasZeroRateGovtItem && (
+            {govtSuppliedItems.length > 0 && includeRiceInBill && hasZeroRateGovtItem && (
               <button
                 type="button"
                 onClick={() => setShowBreakup(true)}
@@ -1470,15 +2130,24 @@ export default function AttendancePage() {
           </div>
         </div>
 
-        <label className="inline-flex items-center gap-2 text-xs font-semibold text-zinc-700 dark:text-zinc-300 cursor-pointer select-none">
-          <input
-            type="checkbox"
-            checked={includeRiceInBill}
-            onChange={(e) => setIncludeRiceInBill(e.target.checked)}
-            className="w-4 h-4 rounded accent-emerald-600 cursor-pointer"
-          />
-          {t("Include in bill", "बिल में जोड़ें")}
-        </label>
+        {govtSuppliedItems.length > 0 ? (
+          <label className="inline-flex items-center gap-2 text-xs font-semibold text-zinc-700 dark:text-zinc-300 cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={includeRiceInBill}
+              onChange={(e) => setIncludeRiceInBill(e.target.checked)}
+              className="w-4 h-4 rounded accent-emerald-600 cursor-pointer"
+            />
+            {t("Include in bill", "बिल में जोड़ें")}
+          </label>
+        ) : (
+          <Link
+            href="/menu-norms?tab=rates"
+            className="text-xs font-semibold text-zinc-500 dark:text-zinc-400 hover:text-emerald-700 dark:hover:text-emerald-400 hover:underline"
+          >
+            {t("Off in Setup →", "सेटिंग्स में बंद →")}
+          </Link>
+        )}
       </section>
 
       {invoiceError && (
@@ -1494,10 +2163,23 @@ export default function AttendancePage() {
             <div className="text-xs font-medium text-zinc-500 dark:text-zinc-400">
               {localizedMonthLabel} • {totalKgs.toFixed(3)} kg{" "}
               {t("total ration", "कुल राशन")}
+              {isTwoSeparateBills && separateBillsCount === 2 && (
+                <span className="ml-1.5 text-emerald-700 dark:text-emerald-400 font-semibold">
+                  • {t("2 Separate Bills", "2 अलग बिल")}
+                </span>
+              )}
             </div>
             <div className="text-3xl font-extrabold text-zinc-950 dark:text-zinc-50 font-mono-num mt-0.5">
               ₹{formatInrCurrency(activeSummary.grandTotal)}
             </div>
+            {isTwoSeparateBills && separateBillsCount === 2 && (
+              <div className="text-xs text-zinc-600 dark:text-zinc-300 font-mono-num mt-0.5">
+                {t("Class 1–5:", "1–5:")} ₹
+                {formatInrCurrency(sepBill15.summary.grandTotal)} +{" "}
+                {t("Class 6–8:", "6–8:")} ₹
+                {formatInrCurrency(sepBill68.summary.grandTotal)}
+              </div>
+            )}
             <div className="text-xs text-zinc-500 dark:text-zinc-400 mt-1">
               {t("Subtotal", "उप-योग")} ₹
               {formatInrCurrency(activeSummary.subtotal)} + GST ₹
@@ -1509,9 +2191,14 @@ export default function AttendancePage() {
               >
                 {showBreakup
                   ? t("Hide items", "सामान छुपाएं")
+                  : excludedItemIds.length > 0
+                  ? t(
+                      `${includedItemsCount}/${totalBillableItemsCount} items in bill • Toggle / Prices`,
+                      `${includedItemsCount}/${totalBillableItemsCount} सामान बिल में • चालू/बंद व दाम`
+                    )
                   : t(
-                      `Review ${activeLines.length} items & adjust prices`,
-                      `${activeLines.length} सामान देखें और दाम बदलें`
+                      `Review ${includedItemsCount} items (on/off & prices)`,
+                      `${includedItemsCount} सामान देखें (चालू/बंद व दाम)`
                     )}
                 {showBreakup ? (
                   <ChevronUp className="w-3.5 h-3.5" />
@@ -1529,13 +2216,17 @@ export default function AttendancePage() {
                 creatingInvoice ||
                 !selectedSchool ||
                 !selectedVendor ||
-                activeSummary.grandTotal <= 0
+                (isTwoSeparateBills
+                  ? separateBillsCount === 0
+                  : activeSummary.grandTotal <= 0)
               }
               onClick={() => void handleGenerateInvoice("DRAFT")}
               className="inline-flex items-center justify-center gap-1.5 bg-white dark:bg-zinc-800 hover:bg-zinc-50 dark:hover:bg-zinc-700 border border-zinc-200 dark:border-zinc-700 text-zinc-800 dark:text-zinc-100 font-semibold text-xs sm:text-sm px-4 py-3 rounded-xl transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
             >
               <Save className="w-4 h-4" />
-              {t("Save Draft", "ड्राफ्ट सेव")}
+              {isTwoSeparateBills && separateBillsCount === 2
+                ? t("Save 2 Drafts", "2 ड्राफ्ट सेव")
+                : t("Save Draft", "ड्राफ्ट सेव")}
             </button>
 
             <button
@@ -1544,13 +2235,23 @@ export default function AttendancePage() {
                 creatingInvoice ||
                 !selectedSchool ||
                 !selectedVendor ||
-                activeSummary.grandTotal <= 0
+                (isTwoSeparateBills
+                  ? separateBillsCount === 0
+                  : activeSummary.grandTotal <= 0)
               }
               onClick={() => void handleGenerateInvoice("ISSUED")}
               className="inline-flex items-center justify-center gap-2 bg-emerald-600 hover:bg-emerald-700 active:scale-[0.98] text-white font-semibold text-sm px-5 py-3 rounded-xl shadow-xs transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
             >
               {creatingInvoice
                 ? t("Creating Bill...", "बिल बन रहा है...")
+                : isTwoSeparateBills
+                ? separateBillsCount === 2
+                  ? t("Create 2 Separate Bills", "2 अलग बिल बनाएं")
+                  : hasSepBill15
+                  ? t("Create Class 1–5 Bill", "कक्षा 1–5 बिल बनाएं")
+                  : hasSepBill68
+                  ? t("Create Class 6–8 Bill", "कक्षा 6–8 बिल बनाएं")
+                  : t("Create Monthly Bill", "मासिक बिल बनाएं")
                 : t("Create Monthly Bill", "मासिक बिल बनाएं")}
               <ArrowRight className="w-4 h-4" />
             </button>
@@ -1560,12 +2261,49 @@ export default function AttendancePage() {
         {/* Collapsible Item & Rate Table */}
         {showBreakup && (
           <div className="border-t border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900">
+            {isTwoSeparateBills && hasSepBill15 && hasSepBill68 && (
+              <div className="px-4 py-2.5 bg-emerald-50/40 dark:bg-emerald-950/20 border-b border-zinc-200/80 dark:border-zinc-800 flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="font-semibold text-zinc-700 dark:text-zinc-300">
+                  {t("Inspect Bill Items:", "बिल का सामान देखें:")}
+                </span>
+                <div className="inline-flex bg-zinc-200/70 dark:bg-zinc-800 p-0.5 rounded-lg">
+                  <button
+                    type="button"
+                    onClick={() => setActiveBreakupBillTab("1_5")}
+                    className={`px-2.5 py-1 rounded-md font-semibold transition cursor-pointer ${
+                      effectiveBreakupTab === "1_5"
+                        ? "bg-white dark:bg-zinc-900 text-zinc-950 dark:text-zinc-50 shadow-xs"
+                        : "text-zinc-600 dark:text-zinc-400"
+                    }`}
+                  >
+                    {t("Class 1–5", "कक्षा 1–5")} (₹
+                    {formatInrCurrency(sepBill15.summary.grandTotal)})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setActiveBreakupBillTab("6_8")}
+                    className={`px-2.5 py-1 rounded-md font-semibold transition cursor-pointer ${
+                      effectiveBreakupTab === "6_8"
+                        ? "bg-white dark:bg-zinc-900 text-zinc-950 dark:text-zinc-50 shadow-xs"
+                        : "text-zinc-600 dark:text-zinc-400"
+                    }`}
+                  >
+                    {t("Class 6–8", "कक्षा 6–8")} (₹
+                    {formatInrCurrency(sepBill68.summary.grandTotal)})
+                  </button>
+                </div>
+              </div>
+            )}
             <div className="px-4 py-2.5 bg-zinc-50/80 dark:bg-zinc-950/40 border-b border-zinc-200/80 dark:border-zinc-800 flex flex-wrap items-center justify-between gap-2 text-xs">
               <div className="text-zinc-600 dark:text-zinc-300">
                 {t(
-                  "Adjust any price for this bill",
-                  "इस बिल के लिए किसी भी सामान का दाम बदलें"
-                )}
+                  "Toggle items on/off or adjust prices",
+                  "सामान चालू/बंद करें या दाम बदलें"
+                )}{" "}
+                <span className="font-mono-num text-[11px] text-zinc-500 dark:text-zinc-400">
+                  ({includedItemsCount}/{totalBillableItemsCount}{" "}
+                  {t("in bill", "बिल में")})
+                </span>
                 {activeCardOverrideCount > 0 && (
                   <span className="ml-1.5 text-[11px] font-semibold text-emerald-700 dark:text-emerald-400">
                     ({activeCardOverrideCount}{" "}
@@ -1579,31 +2317,47 @@ export default function AttendancePage() {
                 )}
               </div>
 
-              {customOverrideCount > 0 && (
+              {(customOverrideCount > 0 || excludedItemIds.length > 0) && (
                 <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    disabled={savingBillRates}
-                    onClick={() => {
-                      setCustomRates({});
-                      setRateSaveNotice(null);
-                    }}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-[11px] font-semibold text-zinc-600 dark:text-zinc-300 hover:bg-zinc-50 dark:hover:bg-zinc-800 cursor-pointer disabled:opacity-50"
-                  >
-                    <RotateCcw className="w-3 h-3" />
-                    {t("Reset", "रीसेट")} ({customOverrideCount})
-                  </button>
-                  <button
-                    type="button"
-                    disabled={savingBillRates}
-                    onClick={() => void handleSaveBillRatesToCard()}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-semibold cursor-pointer disabled:opacity-50"
-                  >
-                    <Save className="w-3 h-3" />
-                    {savingBillRates
-                      ? t("Saving...", "सेव हो रहा है...")
-                      : t("Save these prices", "ये दाम सेव करें")}
-                  </button>
+                  {excludedItemIds.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setExcludedItemIds([])}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-[11px] font-semibold text-emerald-700 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 cursor-pointer"
+                    >
+                      {t(
+                        `Include all (${excludedItemIds.length} off)`,
+                        `सभी जोड़ें (${excludedItemIds.length} बंद)`
+                      )}
+                    </button>
+                  )}
+                  {customOverrideCount > 0 && (
+                    <>
+                      <button
+                        type="button"
+                        disabled={savingBillRates}
+                        onClick={() => {
+                          setCustomRates({});
+                          setRateSaveNotice(null);
+                        }}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-[11px] font-semibold text-zinc-600 dark:text-zinc-300 hover:bg-zinc-50 dark:hover:bg-zinc-800 cursor-pointer disabled:opacity-50"
+                      >
+                        <RotateCcw className="w-3 h-3" />
+                        {t("Reset", "रीसेट")} ({customOverrideCount})
+                      </button>
+                      <button
+                        type="button"
+                        disabled={savingBillRates}
+                        onClick={() => void handleSaveBillRatesToCard()}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-semibold cursor-pointer disabled:opacity-50"
+                      >
+                        <Save className="w-3 h-3" />
+                        {savingBillRates
+                          ? t("Saving...", "सेव हो रहा है...")
+                          : t("Save these prices", "ये दाम सेव करें")}
+                      </button>
+                    </>
+                  )}
                 </div>
               )}
             </div>
@@ -1613,7 +2367,7 @@ export default function AttendancePage() {
                 <thead className="bg-zinc-50 dark:bg-zinc-900/60 text-zinc-500 dark:text-zinc-400 border-b border-zinc-200 dark:border-zinc-800">
                   <tr>
                     <th className="py-2.5 pl-4 pr-2 font-semibold">
-                      {t("Item", "सामान")}
+                      {t("Include • Item", "शामिल • सामान")}
                     </th>
                     <th className="py-2.5 px-2 font-semibold text-right">
                       {t("Qty", "मात्रा")}
@@ -1627,40 +2381,109 @@ export default function AttendancePage() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800/80">
-                  {activeLines.map((line) => {
-                    const rateInfo = resolvedRates.resolvedByItem[line.itemId];
+                  {items.map((item) => {
+                    const isIncluded = item.isGovtSupplied
+                      ? includeRiceInBill
+                      : !excludedItemSet.has(item.id);
+                    const line = isIncluded
+                      ? activeLineByItemId.get(item.id)
+                      : undefined;
+                    const rateInfo = resolvedRates.resolvedByItem[item.id];
                     const source = rateInfo?.source ?? "GLOBAL_DEFAULT";
                     const badge = RATE_SOURCE_STYLE[source];
-                    const itemMeta = itemById.get(line.itemId);
+                    const effectiveRate =
+                      line?.rate ?? rateInfo?.rate ?? item.defaultRate;
                     const title = formatItemTitle(
                       {
-                        name: line.description,
-                        hindiName: itemMeta?.hindiName ?? "",
+                        name: item.name,
+                        hindiName: item.hindiName ?? "",
                       },
                       lang
                     );
 
                     return (
-                      <tr key={line.itemId}>
+                      <tr
+                        key={item.id}
+                        className={
+                          isIncluded
+                            ? ""
+                            : "bg-zinc-50/60 dark:bg-zinc-950/30 opacity-65"
+                        }
+                      >
                         <td className="py-2.5 pl-4 pr-2">
-                          <div className="font-medium text-zinc-900 dark:text-zinc-100">
-                            {title.primary}
-                          </div>
-                          {(title.secondary || line.gstRate > 0) && (
-                            <div className="text-[11px] text-zinc-400">
-                              {title.secondary}
-                              {title.secondary && line.gstRate > 0 ? " • " : ""}
-                              {line.gstRate > 0 ? `${line.gstRate}% GST` : ""}
+                          <div className="flex items-start gap-2.5 min-w-[145px]">
+                            <button
+                              type="button"
+                              role="switch"
+                              aria-checked={isIncluded}
+                              aria-label={
+                                isIncluded
+                                  ? `${t("Exclude from bill:", "बिल से हटाएं:")} ${
+                                      title.primary
+                                    }`
+                                  : `${t("Include in bill:", "बिल में जोड़ें:")} ${
+                                      title.primary
+                                    }`
+                              }
+                              onClick={() => toggleBillItemIncluded(item)}
+                              className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors cursor-pointer mt-0.5 focus:outline-none focus:ring-2 focus:ring-emerald-500/40 ${
+                                isIncluded
+                                  ? "bg-emerald-600"
+                                  : "bg-zinc-300 dark:bg-zinc-700"
+                              }`}
+                            >
+                              <span
+                                className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow-xs transition-transform ${
+                                  isIncluded
+                                    ? "translate-x-[18px]"
+                                    : "translate-x-[3px]"
+                                }`}
+                              />
+                            </button>
+
+                            <div className="min-w-0">
+                              <div
+                                className={`font-medium ${
+                                  isIncluded
+                                    ? "text-zinc-900 dark:text-zinc-100"
+                                    : "text-zinc-500 dark:text-zinc-400 line-through"
+                                }`}
+                              >
+                                {title.primary}
+                              </div>
+                              <div className="text-[11px] text-zinc-400">
+                                {!isIncluded ? (
+                                  <span className="text-rose-600 dark:text-rose-400 font-medium">
+                                    {t("Off • Not in bill", "बंद • बिल में नहीं")}
+                                  </span>
+                                ) : (
+                                  <>
+                                    {title.secondary}
+                                    {title.secondary && item.gstRate > 0
+                                      ? " • "
+                                      : ""}
+                                    {item.gstRate > 0
+                                      ? `${item.gstRate}% GST`
+                                      : ""}
+                                  </>
+                                )}
+                              </div>
                             </div>
-                          )}
+                          </div>
                         </td>
                         <td className="py-2.5 px-2 text-right font-mono-num text-zinc-600 dark:text-zinc-300">
-                          {line.unit === "KGS"
-                            ? line.qty.toFixed(3)
-                            : line.qty}{" "}
-                          <span className="text-[11px] text-zinc-400">
-                            {line.unit}
-                          </span>
+                          {isIncluded && line ? (
+                            <>
+                              {line.unit === "KGS"
+                                ? line.qty.toFixed(3)
+                                : line.qty}{" "}
+                              <span className="text-[11px] text-zinc-400">
+                                {line.unit}
+                              </span>
+                            </>
+                          ) : (
+                            <span className="text-zinc-400">—</span>
+                          )}
                         </td>
                         <td className="py-2.5 px-2 text-right">
                           <div className="inline-flex items-center justify-end gap-1.5">
@@ -1676,7 +2499,8 @@ export default function AttendancePage() {
                               inputMode="decimal"
                               min={0}
                               step="0.01"
-                              value={line.rate}
+                              disabled={!isIncluded}
+                              value={effectiveRate}
                               onChange={(e) => {
                                 setRateSaveNotice(null);
                                 const val = Math.max(
@@ -1685,13 +2509,13 @@ export default function AttendancePage() {
                                 );
                                 setCustomRates((prev) => ({
                                   ...prev,
-                                  [line.itemId]: val,
+                                  [item.id]: val,
                                 }));
                               }}
                               aria-label={`${t("Price for", "दर:")} ${
-                                line.description
+                                item.name
                               }`}
-                              className="w-16 text-right rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-2 py-1 text-xs font-semibold font-mono-num"
+                              className="w-16 text-right rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-2 py-1 text-xs font-semibold font-mono-num disabled:opacity-50 disabled:cursor-not-allowed"
                             />
                             {source === "CUSTOM_BILL" && (
                               <button
@@ -1703,7 +2527,7 @@ export default function AttendancePage() {
                                 onClick={() =>
                                   setCustomRates((prev) => {
                                     const next = { ...prev };
-                                    delete next[line.itemId];
+                                    delete next[item.id];
                                     return next;
                                   })
                                 }
@@ -1715,7 +2539,11 @@ export default function AttendancePage() {
                           </div>
                         </td>
                         <td className="py-2.5 pl-2 pr-4 text-right font-semibold font-mono-num text-zinc-900 dark:text-zinc-100">
-                          ₹{formatInrCurrency(line.amount)}
+                          {isIncluded && line ? (
+                            `₹${formatInrCurrency(line.amount)}`
+                          ) : (
+                            <span className="text-zinc-400">₹0.00</span>
+                          )}
                         </td>
                       </tr>
                     );

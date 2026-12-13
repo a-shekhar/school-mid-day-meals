@@ -3,7 +3,6 @@
 import { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
-  Archive,
   Building2,
   Check,
   ChevronDown,
@@ -13,7 +12,6 @@ import {
   Pencil,
   Plus,
   RefreshCw,
-  RotateCcw,
   Save,
   Trash2,
   UtensilsCrossed,
@@ -121,8 +119,15 @@ export default function SetupPage() {
   // Item add/edit modal & view state
   const [itemModalOpen, setItemModalOpen] = useState(false);
   const [editingItem, setEditingItem] = useState<MdmItem | null>(null);
-  const [showArchivedItems, setShowArchivedItems] = useState(false);
   const [busyItemId, setBusyItemId] = useState<string | null>(null);
+
+  const allMasterItems = useMemo(
+    () =>
+      [...items, ...archivedItems].sort(
+        (a, b) => a.slNo - b.slNo || a.name.localeCompare(b.name)
+      ),
+    [items, archivedItems]
+  );
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
@@ -330,18 +335,18 @@ export default function SetupPage() {
     const otherOverrides = rateOverrides.filter(
       (r) => !(r.vendorId === activeVendorId && r.yearMonth === activeYearMonth)
     );
-    return resolveItemRates(items, otherOverrides, {
+    return resolveItemRates(allMasterItems, otherOverrides, {
       vendorId: activeVendorId,
       yearMonth: activeYearMonth,
     }).resolvedByItem;
-  }, [items, rateOverrides, activeVendorId, activeYearMonth]);
+  }, [allMasterItems, rateOverrides, activeVendorId, activeYearMonth]);
 
   const dirtySummary = useMemo(() => {
     const globalUpdates: { id: string; defaultRate: number }[] = [];
     const overrideUpdates: ItemRateOverrideEntryInput[] = [];
     const invalidIds: string[] = [];
 
-    for (const item of items) {
+    for (const item of allMasterItems) {
       if (!Object.prototype.hasOwnProperty.call(draftInputs, item.id)) {
         continue;
       }
@@ -391,7 +396,7 @@ export default function SetupPage() {
         ? globalUpdates.length
         : overrideUpdates.length,
     };
-  }, [items, draftInputs, isGlobalMasterScope, exactScopeMap]);
+  }, [allMasterItems, draftInputs, isGlobalMasterScope, exactScopeMap]);
 
   const selectedVendor = vendors.find((v) => v.id === activeVendorId) ?? null;
 
@@ -502,35 +507,41 @@ export default function SetupPage() {
     }
   }
 
-  async function handleArchiveItem(itemId: string) {
+  async function handleToggleItemActive(
+    item: MdmItem,
+    sourceTab: "rates" | "menu" = "rates"
+  ) {
+    const currentlyOn = item.isActive !== false;
     setRateError(null);
-    setBusyItemId(itemId);
+    setNormActionError(null);
+    setBusyItemId(item.id);
     try {
-      await deleteItem(itemId);
-      setRateSavedNotice(t("Item archived", "सामान आर्काइव किया गया"));
+      if (currentlyOn) {
+        await deleteItem(item.id);
+      } else {
+        await restoreItem(item.id);
+      }
+      const msg = currentlyOn
+        ? t(`${item.name} turned OFF`, `${item.name} बंद किया गया`)
+        : t(`${item.name} turned ON`, `${item.name} चालू किया गया`);
+      if (sourceTab === "rates") {
+        setRateSavedNotice(msg);
+      } else {
+        setNormSavedNotice(msg);
+      }
     } catch (err) {
-      setRateError(
+      const msg =
         err instanceof Error
           ? err.message
-          : t("Failed to archive item.", "सामान हटाया नहीं जा सका।")
-      );
-    } finally {
-      setBusyItemId(null);
-    }
-  }
-
-  async function handleRestoreItem(itemId: string) {
-    setRateError(null);
-    setBusyItemId(itemId);
-    try {
-      await restoreItem(itemId);
-      setRateSavedNotice(t("Item restored", "सामान वापस जोड़ा गया"));
-    } catch (err) {
-      setRateError(
-        err instanceof Error
-          ? err.message
-          : t("Failed to restore item.", "सामान वापस नहीं जुड़ सका।")
-      );
+          : t(
+              "Failed to update item status.",
+              "सामान की स्थिति बदली नहीं जा सकी।"
+            );
+      if (sourceTab === "rates") {
+        setRateError(msg);
+      } else {
+        setNormActionError(msg);
+      }
     } finally {
       setBusyItemId(null);
     }
@@ -584,7 +595,11 @@ export default function SetupPage() {
         >
           <IndianRupee className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
           <span className="truncate">
-            {t("Item Prices", "दाम सूची")} ({items.length})
+            {t("Item Prices", "दाम सूची")} (
+            {archivedItems.length > 0
+              ? `${items.length}/${allMasterItems.length}`
+              : items.length}
+            )
           </span>
         </button>
         <button
@@ -648,16 +663,11 @@ export default function SetupPage() {
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
-                {isGlobalMasterScope && archivedItems.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => setShowArchivedItems((v) => !v)}
-                    className="inline-flex items-center gap-1 text-xs font-medium text-zinc-600 dark:text-zinc-300 bg-zinc-100 dark:bg-zinc-800 hover:bg-zinc-200 dark:hover:bg-zinc-700 px-3 py-1.5 rounded-xl transition cursor-pointer"
-                  >
-                    {showArchivedItems
-                      ? t("Hide Archived", "पुराने छुपाएं")
-                      : `${t("Archived", "आर्काइव")} (${archivedItems.length})`}
-                  </button>
+                {archivedItems.length > 0 && (
+                  <span className="text-[11px] font-semibold px-2.5 py-1 rounded-lg bg-zinc-100 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300">
+                    {items.length}/{allMasterItems.length}{" "}
+                    {t("on", "चालू")}
+                  </span>
                 )}
                 {isGlobalMasterScope && (
                   <button
@@ -859,7 +869,7 @@ export default function SetupPage() {
 
           {/* Items & Prices Table */}
           <section className="bg-white dark:bg-zinc-900 rounded-2xl border border-zinc-200/90 dark:border-zinc-800 overflow-hidden shadow-[0_1px_2px_rgba(0,0,0,0.03)]">
-            {itemsLoading && items.length === 0 ? (
+            {itemsLoading && allMasterItems.length === 0 ? (
               <div className="p-8 text-center text-xs text-zinc-500 dark:text-zinc-400">
                 {t("Loading item prices...", "दाम लोड हो रहे हैं...")}
               </div>
@@ -869,7 +879,7 @@ export default function SetupPage() {
                   <thead className="bg-zinc-50 dark:bg-zinc-900/60 text-zinc-500 dark:text-zinc-400 border-b border-zinc-200 dark:border-zinc-800">
                     <tr>
                       <th className="py-2.5 pl-4 pr-2 font-semibold">
-                        {t("Item", "सामान")}
+                        {t("On/Off • Item", "चालू/बंद • सामान")}
                       </th>
                       {isGlobalMasterScope ? (
                         <th className="py-2.5 px-2 font-semibold text-right">
@@ -888,7 +898,9 @@ export default function SetupPage() {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800/80">
-                    {items.map((item) => {
+                    {allMasterItems.map((item) => {
+                      const isOn = item.isActive !== false;
+                      const isBusy = busyItemId === item.id;
                       const hasDraft = Object.prototype.hasOwnProperty.call(
                         draftInputs,
                         item.id
@@ -917,49 +929,86 @@ export default function SetupPage() {
                         ];
 
                       return (
-                        <tr key={item.id}>
+                        <tr
+                          key={item.id}
+                          className={
+                            isOn
+                              ? ""
+                              : "bg-zinc-50/60 dark:bg-zinc-950/30 opacity-65"
+                          }
+                        >
                           <td className="py-2.5 pl-4 pr-2">
-                            <div className="font-semibold text-zinc-900 dark:text-zinc-100 flex flex-wrap items-center gap-1.5">
-                              <span>
-                                {item.slNo}. {title.primary}
-                              </span>
-                              {item.isGovtSupplied && (
-                                <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300">
-                                  {t("Govt Free", "सरकारी निःशुल्क")}
-                                </span>
-                              )}
-                              {isGlobalMasterScope && (
-                                <>
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      setEditingItem(item);
-                                      setItemModalOpen(true);
-                                    }}
-                                    title={`${t("Edit", "बदलें")} ${item.name}`}
-                                    className="p-1 rounded-md text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition cursor-pointer"
-                                  >
-                                    <Pencil className="w-3 h-3" />
-                                  </button>
-                                  <button
-                                    type="button"
-                                    disabled={busyItemId === item.id}
-                                    onClick={() =>
-                                      void handleArchiveItem(item.id)
+                            <div className="flex items-start gap-2.5 min-w-[165px]">
+                              <button
+                                type="button"
+                                role="switch"
+                                aria-checked={isOn}
+                                disabled={isBusy}
+                                aria-label={
+                                  isOn
+                                    ? `${t("Turn off", "बंद करें")}: ${title.primary}`
+                                    : `${t("Turn on", "चालू करें")}: ${title.primary}`
+                                }
+                                onClick={() =>
+                                  void handleToggleItemActive(item, "rates")
+                                }
+                                className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors cursor-pointer mt-0.5 focus:outline-none focus:ring-2 focus:ring-emerald-500/40 disabled:opacity-50 ${
+                                  isOn
+                                    ? "bg-emerald-600"
+                                    : "bg-zinc-300 dark:bg-zinc-700"
+                                }`}
+                              >
+                                <span
+                                  className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow-xs transition-transform ${
+                                    isOn
+                                      ? "translate-x-[18px]"
+                                      : "translate-x-[3px]"
+                                  }`}
+                                />
+                              </button>
+
+                              <div className="min-w-0">
+                                <div className="font-semibold text-zinc-900 dark:text-zinc-100 flex flex-wrap items-center gap-1.5">
+                                  <span
+                                    className={
+                                      isOn
+                                        ? ""
+                                        : "line-through text-zinc-500 dark:text-zinc-400"
                                     }
-                                    title={`${t("Archive", "आर्काइव")} ${item.name}`}
-                                    className="p-1 rounded-md text-zinc-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 transition cursor-pointer disabled:opacity-50"
                                   >
-                                    <Archive className="w-3 h-3" />
-                                  </button>
-                                </>
-                              )}
-                            </div>
-                            {title.secondary && (
-                              <div className="text-[11px] text-zinc-500 dark:text-zinc-400">
-                                {title.secondary}
+                                    {item.slNo}. {title.primary}
+                                  </span>
+                                  {item.isGovtSupplied && (
+                                    <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300">
+                                      {t("Govt Free", "सरकारी निःशुल्क")}
+                                    </span>
+                                  )}
+                                  {!isOn && (
+                                    <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300">
+                                      {t("Off", "बंद")}
+                                    </span>
+                                  )}
+                                  {isGlobalMasterScope && (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setEditingItem(item);
+                                        setItemModalOpen(true);
+                                      }}
+                                      title={`${t("Edit", "बदलें")} ${item.name}`}
+                                      className="p-1 rounded-md text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition cursor-pointer"
+                                    >
+                                      <Pencil className="w-3 h-3" />
+                                    </button>
+                                  )}
+                                </div>
+                                {title.secondary && (
+                                  <div className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                                    {title.secondary}
+                                  </div>
+                                )}
                               </div>
-                            )}
+                            </div>
                           </td>
 
                           {isGlobalMasterScope ? (
@@ -1051,46 +1100,6 @@ export default function SetupPage() {
             )}
           </section>
 
-          {isGlobalMasterScope &&
-            showArchivedItems &&
-            archivedItems.length > 0 && (
-              <section className="bg-white dark:bg-zinc-900 rounded-2xl border border-zinc-200/90 dark:border-zinc-800 overflow-hidden shadow-[0_1px_2px_rgba(0,0,0,0.03)]">
-                <div className="px-4 py-3 border-b border-zinc-100 dark:border-zinc-800 text-xs font-semibold text-zinc-500 dark:text-zinc-400">
-                  {t("Archived Items", "आर्काइव किए गए सामान")} (
-                  {archivedItems.length})
-                </div>
-                <div className="divide-y divide-zinc-100 dark:divide-zinc-800/80">
-                  {archivedItems.map((item) => {
-                    const title = formatItemTitle(item, lang);
-                    return (
-                      <div
-                        key={item.id}
-                        className="px-4 py-2.5 flex items-center justify-between gap-3 text-xs"
-                      >
-                        <div>
-                          <div className="font-semibold text-zinc-700 dark:text-zinc-300">
-                            {title.primary}
-                          </div>
-                          <div className="text-[11px] text-zinc-400">
-                            {title.secondary ? `${title.secondary} • ` : ""}₹
-                            {item.defaultRate}/{item.unit}
-                          </div>
-                        </div>
-                        <button
-                          type="button"
-                          disabled={busyItemId === item.id}
-                          onClick={() => void handleRestoreItem(item.id)}
-                          className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-700 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/60 hover:bg-emerald-100 dark:hover:bg-emerald-900/60 px-2.5 py-1 rounded-lg transition cursor-pointer disabled:opacity-50"
-                        >
-                          <RotateCcw className="w-3 h-3" />
-                          {t("Restore", "वापस लाएं")}
-                        </button>
-                      </div>
-                    );
-                  })}
-                </div>
-              </section>
-            )}
         </div>
       )}
 
@@ -1392,20 +1401,68 @@ export default function SetupPage() {
                                 ? draft.g68
                                 : String(rule.gramsOrQty6To8);
 
+                            const isItemOn = item ? item.isActive !== false : true;
+                            const isBusyItem = item ? busyItemId === item.id : false;
+
                             return (
                               <div
                                 key={rule.id}
-                                className="flex items-center justify-between gap-2 px-3 py-2.5 rounded-xl bg-zinc-50 dark:bg-zinc-950/60 border border-zinc-200/70 dark:border-zinc-800 text-xs"
+                                className={`flex items-center justify-between gap-2 px-3 py-2.5 rounded-xl border text-xs transition ${
+                                  isItemOn
+                                    ? "bg-zinc-50 dark:bg-zinc-950/60 border-zinc-200/70 dark:border-zinc-800"
+                                    : "bg-zinc-100/70 dark:bg-zinc-950/30 border-zinc-200/50 dark:border-zinc-800/60 opacity-65"
+                                }`}
                               >
-                                <div className="min-w-0">
-                                  <div className="font-semibold text-zinc-900 dark:text-zinc-100 truncate">
-                                    {title.primary}
-                                  </div>
-                                  {title.secondary && (
-                                    <div className="text-[11px] text-zinc-500 dark:text-zinc-400">
-                                      {title.secondary}
-                                    </div>
+                                <div className="flex items-center gap-2.5 min-w-0">
+                                  {item && (
+                                    <button
+                                      type="button"
+                                      role="switch"
+                                      aria-checked={isItemOn}
+                                      disabled={isBusyItem}
+                                      aria-label={
+                                        isItemOn
+                                          ? `${t("Turn off", "बंद करें")}: ${title.primary}`
+                                          : `${t("Turn on", "चालू करें")}: ${title.primary}`
+                                      }
+                                      onClick={() =>
+                                        void handleToggleItemActive(item, "menu")
+                                      }
+                                      className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors cursor-pointer focus:outline-none focus:ring-2 focus:ring-emerald-500/40 disabled:opacity-50 ${
+                                        isItemOn
+                                          ? "bg-emerald-600"
+                                          : "bg-zinc-300 dark:bg-zinc-700"
+                                      }`}
+                                    >
+                                      <span
+                                        className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow-xs transition-transform ${
+                                          isItemOn
+                                            ? "translate-x-[18px]"
+                                            : "translate-x-[3px]"
+                                        }`}
+                                      />
+                                    </button>
                                   )}
+                                  <div className="min-w-0">
+                                    <div
+                                      className={`font-semibold truncate ${
+                                        isItemOn
+                                          ? "text-zinc-900 dark:text-zinc-100"
+                                          : "text-zinc-500 dark:text-zinc-400 line-through"
+                                      }`}
+                                    >
+                                      {title.primary}
+                                    </div>
+                                    <div className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                                      {!isItemOn ? (
+                                        <span className="text-rose-600 dark:text-rose-400 font-medium">
+                                          {t("Off • Not in bills", "बंद • बिल में नहीं")}
+                                        </span>
+                                      ) : (
+                                        title.secondary
+                                      )}
+                                    </div>
+                                  </div>
                                 </div>
 
                                 {editingMenu ? (

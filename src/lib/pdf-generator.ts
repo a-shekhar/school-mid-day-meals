@@ -96,13 +96,14 @@ function buildInvoicePdfDoc(invoice: Invoice): {
   doc.setTextColor(0, 0, 0);
   doc.setFont("helvetica", "bold");
   doc.setFontSize(10.5);
-  doc.text(invoice.buyer.name.toUpperCase(), margin, y);
+  const buyerLines = doc.splitTextToSize(invoice.buyer.name.toUpperCase(), 112);
+  doc.text(buyerLines, margin, y);
 
   doc.setFont("helvetica", "normal");
   doc.setFontSize(8.5);
   doc.text(invoice.periodLabel, pageWidth - margin, y, { align: "right" });
 
-  y += 4.2;
+  y += Math.max(buyerLines.length * 4.4, 4.4);
   doc.setFontSize(8);
   doc.setTextColor(70, 70, 70);
   doc.text(

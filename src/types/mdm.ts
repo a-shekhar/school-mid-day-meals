@@ -2,6 +2,8 @@ export type Weekday = "MON" | "TUE" | "WED" | "THU" | "FRI" | "SAT";
 export type NormWeekday = Weekday | "ALL";
 export type ClassGroup = "1_5" | "6_8";
 export type CalculationMode = "ATTENDANCE_TO_BILL" | "BUDGET_TO_ATTENDANCE";
+export type BudgetAllocationMode = "COMBINED" | "SEPARATE";
+export type SeparateBudgetBillPreference = "COMBINED_BILL" | "TWO_BILLS";
 export type WeekdayDistributionMode = "CALENDAR" | "EQUAL";
 export type InvoiceStatus = "DRAFT" | "ISSUED" | "PAID" | "CANCELLED";
 

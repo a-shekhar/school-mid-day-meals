@@ -9,6 +9,7 @@ import {
   ChevronDown,
   ChevronUp,
   CopyPlus,
+  Download,
   FileSpreadsheet,
   History,
   Save,
@@ -25,6 +26,7 @@ import {
   formatMonthLocalized,
   getInvoiceStatusMeta,
 } from "@/lib/i18n";
+import { downloadInvoicePdf } from "@/lib/pdf-generator";
 import type { Invoice, InvoiceStatus } from "@/types/mdm";
 
 const ALL_STATUSES: InvoiceStatus[] = ["DRAFT", "ISSUED", "PAID", "CANCELLED"];
@@ -44,6 +46,8 @@ export function InvoiceViewer({ id }: { id: string }) {
   const [viewMode, setViewMode] = useState<"mobile" | "a4">("mobile");
   const [fetchedInvoice, setFetchedInvoice] = useState<Invoice | null>(null);
   const [fetchingById, setFetchingById] = useState(false);
+  const [pairedId, setPairedId] = useState<string | null>(null);
+  const [fetchedPaired, setFetchedPaired] = useState<Invoice | null>(null);
   const [showMoreActions, setShowMoreActions] = useState(false);
   const [busyStatus, setBusyStatus] = useState(false);
   const [noteInput, setNoteInput] = useState("");
@@ -55,6 +59,34 @@ export function InvoiceViewer({ id }: { id: string }) {
 
   const contextInvoice = invoices.find((inv) => inv.id === id) ?? null;
   const invoice = contextInvoice ?? fetchedInvoice;
+  const pairedInvoice = useMemo(() => {
+    if (!pairedId || pairedId === id) return null;
+    return (
+      invoices.find((inv) => inv.id === pairedId) ??
+      (fetchedPaired?.id === pairedId ? fetchedPaired : null)
+    );
+  }, [pairedId, id, invoices, fetchedPaired]);
+
+  useEffect(() => {
+    const param = new URLSearchParams(window.location.search).get("paired");
+    setPairedId(param && param !== id ? param : null);
+  }, [id]);
+
+  useEffect(() => {
+    if (!pairedId || pairedId === id || invoicesLoading) return;
+    if (invoices.some((inv) => inv.id === pairedId)) return;
+    let active = true;
+    void fetchInvoiceById(pairedId)
+      .then((res) => {
+        if (active && res) setFetchedPaired(res);
+      })
+      .catch(() => {
+        // Ignore if paired bill no longer exists
+      });
+    return () => {
+      active = false;
+    };
+  }, [pairedId, id, invoices, invoicesLoading, fetchInvoiceById]);
 
   useEffect(() => {
     setNoteInput(invoice?.passedAmountNote ?? "");
@@ -263,6 +295,39 @@ export function InvoiceViewer({ id }: { id: string }) {
         </div>
       </div>
 
+      {pairedInvoice && (
+        <div className="no-print rounded-2xl border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/70 dark:bg-emerald-950/30 px-4 py-3 flex flex-wrap items-center justify-between gap-2.5 text-xs">
+          <div className="text-emerald-950 dark:text-emerald-100">
+            <span className="font-bold">
+              {t("Separate Class Bill Ready:", "अलग कक्षा का बिल भी तैयार है:")}
+            </span>{" "}
+            <span>
+              #{pairedInvoice.slNo} ({pairedInvoice.periodLabel}) • ₹
+              {formatInrCurrency(pairedInvoice.grandTotal)}
+            </span>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                downloadInvoicePdf(invoice);
+                downloadInvoicePdf(pairedInvoice);
+              }}
+              className="inline-flex items-center gap-1 font-semibold px-3 py-1.5 rounded-xl bg-white dark:bg-zinc-900 border border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-100/70 dark:hover:bg-emerald-900/50 transition cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5" />
+              {t("Download Both PDFs", "दोनों PDF डाउनलोड करें")}
+            </button>
+            <Link
+              href={`/invoices/${pairedInvoice.id}?paired=${invoice.id}`}
+              className="inline-flex items-center gap-1 font-semibold px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white transition"
+            >
+              {t(`Open Bill #${pairedInvoice.slNo} →`, `बिल #${pairedInvoice.slNo} खोलें →`)}
+            </Link>
+          </div>
+        </div>
+      )}
+
       {confirmDelete && (
         <div className="no-print rounded-2xl border border-rose-200 dark:border-rose-900/60 bg-rose-50 dark:bg-rose-950/40 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
           <div className="text-xs font-semibold text-rose-900 dark:text-rose-200">
@@ -333,10 +398,21 @@ export function InvoiceViewer({ id }: { id: string }) {
                 <div className="flex flex-wrap gap-1.5 mt-2.5">
                   {invoice.totalStudents1To5 !== undefined && (
                     <span className="text-[11px] font-mono-num px-2 py-0.5 rounded-md bg-zinc-100 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-300">
-                      {t("1–5:", "कक्षा 1–5:")}{" "}
-                      {invoice.totalStudents1To5.toLocaleString("en-IN")} |{" "}
-                      {t("6–8:", "6–8:")}{" "}
-                      {(invoice.totalStudents6To8 ?? 0).toLocaleString("en-IN")}
+                      {invoice.totalStudents1To5 > 0 &&
+                      (invoice.totalStudents6To8 ?? 0) === 0
+                        ? `${t("Class 1–5:", "कक्षा 1–5:")} ${invoice.totalStudents1To5.toLocaleString(
+                            "en-IN"
+                          )}`
+                        : (invoice.totalStudents6To8 ?? 0) > 0 &&
+                          invoice.totalStudents1To5 === 0
+                        ? `${t("Class 6–8:", "कक्षा 6–8:")} ${(
+                            invoice.totalStudents6To8 ?? 0
+                          ).toLocaleString("en-IN")}`
+                        : `${t("1–5:", "कक्षा 1–5:")} ${invoice.totalStudents1To5.toLocaleString(
+                            "en-IN"
+                          )} | ${t("6–8:", "6–8:")} ${(
+                            invoice.totalStudents6To8 ?? 0
+                          ).toLocaleString("en-IN")}`}
                     </span>
                   )}
                   {invoice.riceQtyKg !== undefined && (

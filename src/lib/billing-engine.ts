@@ -378,6 +378,30 @@ export function resolveItemRates(
   return { resolvedByItem, rateMap };
 }
 
+export interface BillLineOptions {
+  customRates?: Record<string, number>;
+  includeGovtSupplied?: boolean;
+  excludedItemIds?: string[];
+}
+
+function filterBillableItems(
+  items: MdmItem[],
+  options?: Pick<BillLineOptions, "includeGovtSupplied" | "excludedItemIds">
+): MdmItem[] {
+  const includeGovt = options?.includeGovtSupplied ?? false;
+  const excludedSet =
+    options?.excludedItemIds && options.excludedItemIds.length > 0
+      ? new Set(options.excludedItemIds)
+      : null;
+
+  return items.filter(
+    (item) =>
+      item.isActive !== false &&
+      (includeGovt || !item.isGovtSupplied) &&
+      (!excludedSet || !excludedSet.has(item.id))
+  );
+}
+
 /**
  * Computes item quantities (in KGS / PCS) from Mon-Sat student-days and govt menu norms.
  * Formula per item: sum over Mon-Sat of ((c15 * norm15) + (c68 * norm68)) / 1000 (for grams->KGS)
@@ -386,15 +410,9 @@ export function calculateLinesFromWeekdayAttendance(
   weekdayCounts: WeekdayAttendanceMap,
   norms: MenuNormRule[],
   items: MdmItem[],
-  options?: {
-    customRates?: Record<string, number>;
-    includeGovtSupplied?: boolean;
-  }
+  options?: BillLineOptions
 ): InvoiceLine[] {
-  const includeGovt = options?.includeGovtSupplied ?? false;
-  const activeItems = items.filter(
-    (item) => item.isActive !== false && (includeGovt || !item.isGovtSupplied)
-  );
+  const activeItems = filterBillableItems(items, options);
 
   return activeItems.map((item, idx) => {
     let totalQty = new Decimal(0);
@@ -471,7 +489,7 @@ export function calculateRiceQtyKg(
   return Number(totalKg.toFixed(3));
 }
 
-export function calculateInvoiceSummary(lines: InvoiceLine[]) {
+function calculateInvoiceSummaryCore(lines: InvoiceLine[]) {
   const slabMap = new Map<number, Decimal>();
 
   let subtotal = new Decimal(0);
@@ -522,8 +540,23 @@ export function calculateInvoiceSummary(lines: InvoiceLine[]) {
     totalTax: Number(totalTax.toFixed(2)),
     roundOff: Number(roundOff.toFixed(2)),
     grandTotal: Number(grandTotal.toFixed(2)),
-    taxAmountWords: formatInrWords(Number(totalTax.toFixed(2))),
-    amountWords: formatInrWords(Number(grandTotal.toFixed(2))),
+    gross: Number(grossTotal.toFixed(2)),
+  };
+}
+
+export function calculateInvoiceSummary(lines: InvoiceLine[]) {
+  const core = calculateInvoiceSummaryCore(lines);
+
+  return {
+    taxBreakup: core.taxBreakup,
+    subtotal: core.subtotal,
+    cgstTotal: core.cgstTotal,
+    sgstTotal: core.sgstTotal,
+    totalTax: core.totalTax,
+    roundOff: core.roundOff,
+    grandTotal: core.grandTotal,
+    taxAmountWords: formatInrWords(core.totalTax),
+    amountWords: formatInrWords(core.grandTotal),
   };
 }
 
@@ -535,6 +568,7 @@ export interface BudgetDistributionInput {
   items: MdmItem[];
   customRates?: Record<string, number>;
   includeGovtSupplied?: boolean;
+  excludedItemIds?: string[];
 }
 
 export interface BudgetDistributionResult {
@@ -548,6 +582,47 @@ export interface BudgetDistributionResult {
   riceQtyKg: number;
   remainingBalance: number;
   exactDelta: number;
+}
+
+export interface ClassBudgetBreakdown {
+  targetBudget: number;
+  roundedTarget: number;
+  totalStudents: number;
+  lines: InvoiceLine[];
+  summary: ReturnType<typeof calculateInvoiceSummary>;
+  riceQtyKg: number;
+  remainingBalance: number;
+  exactDelta: number;
+}
+
+export interface SeparateBudgetDistributionInput {
+  budget1To5: number;
+  budget6To8: number;
+  dayWeights: Record<Weekday, number>;
+  norms: MenuNormRule[];
+  items: MdmItem[];
+  customRates?: Record<string, number>;
+  includeGovtSupplied?: boolean;
+  excludedItemIds?: string[];
+}
+
+export interface SeparateBudgetDistributionResult {
+  class1To5Only: BudgetDistributionResult;
+  class6To8Only: BudgetDistributionResult;
+  combined: {
+    targetTotalBudget: number;
+    roundedTargetTotal: number;
+    weekdayCounts: WeekdayAttendanceMap;
+    total1To5: number;
+    total6To8: number;
+    lines: InvoiceLine[];
+    summary: ReturnType<typeof calculateInvoiceSummary>;
+    riceQtyKg: number;
+    remainingBalance: number;
+    exactDelta: number;
+    class1To5: ClassBudgetBreakdown;
+    class6To8: ClassBudgetBreakdown;
+  };
 }
 
 function emptyWeekdayCounts(): WeekdayAttendanceMap {
@@ -572,6 +647,160 @@ function cloneWeekdayCounts(src: WeekdayAttendanceMap): WeekdayAttendanceMap {
   };
 }
 
+function maskWeekdayCounts(
+  src: WeekdayAttendanceMap,
+  keepClass: "15" | "68"
+): WeekdayAttendanceMap {
+  const out = emptyWeekdayCounts();
+  for (const wd of WEEKDAYS) {
+    out[wd] =
+      keepClass === "15"
+        ? { c15: src[wd].c15, c68: 0 }
+        : { c15: 0, c68: src[wd].c68 };
+  }
+  return out;
+}
+
+interface CompiledNormItem {
+  gstRate: number;
+  rate: number;
+  qtyDecimals: number;
+  coef15: Record<Weekday, Decimal>;
+  coef68: Record<Weekday, Decimal>;
+}
+
+function compileNormItems(
+  norms: MenuNormRule[],
+  items: MdmItem[],
+  options?: BillLineOptions
+): CompiledNormItem[] {
+  const activeItems = filterBillableItems(items, options);
+
+  return activeItems.map((item) => {
+    const zeroMap = (): Record<Weekday, Decimal> => ({
+      MON: new Decimal(0),
+      TUE: new Decimal(0),
+      WED: new Decimal(0),
+      THU: new Decimal(0),
+      FRI: new Decimal(0),
+      SAT: new Decimal(0),
+    });
+    const coef15 = zeroMap();
+    const coef68 = zeroMap();
+
+    for (const wd of WEEKDAYS) {
+      for (const rule of norms) {
+        if (
+          rule.itemId !== item.id ||
+          (rule.weekday !== "ALL" && rule.weekday !== wd)
+        ) {
+          continue;
+        }
+        const q15 = new Decimal(rule.gramsOrQty1To5);
+        const q68 = new Decimal(rule.gramsOrQty6To8);
+        coef15[wd] = coef15[wd].plus(rule.unit === "G" ? q15.div(1000) : q15);
+        coef68[wd] = coef68[wd].plus(rule.unit === "G" ? q68.div(1000) : q68);
+      }
+    }
+
+    return {
+      gstRate: item.gstRate,
+      rate: options?.customRates?.[item.id] ?? item.defaultRate,
+      qtyDecimals: item.unit === "KGS" ? 3 : 0,
+      coef15,
+      coef68,
+    };
+  });
+}
+
+function evaluateFastTotals(
+  compiled: CompiledNormItem[],
+  counts: WeekdayAttendanceMap,
+  scope: "BOTH" | "15" | "68" = "BOTH"
+): { grandTotal: number; gross: number } {
+  const slabMap = new Map<number, Decimal>();
+  let subtotal = new Decimal(0);
+
+  for (const item of compiled) {
+    let totalQty = new Decimal(0);
+    for (const wd of WEEKDAYS) {
+      const day = counts[wd];
+      if (!day) continue;
+      if (scope !== "68") {
+        const c15 = Math.max(0, day.c15 || 0);
+        if (c15 > 0 && !item.coef15[wd].isZero()) {
+          totalQty = totalQty.plus(new Decimal(c15).mul(item.coef15[wd]));
+        }
+      }
+      if (scope !== "15") {
+        const c68 = Math.max(0, day.c68 || 0);
+        if (c68 > 0 && !item.coef68[wd].isZero()) {
+          totalQty = totalQty.plus(new Decimal(c68).mul(item.coef68[wd]));
+        }
+      }
+    }
+
+    const roundedQty = totalQty.toDecimalPlaces(item.qtyDecimals);
+    const amount = roundedQty.mul(item.rate).toDecimalPlaces(2);
+    subtotal = subtotal.plus(amount);
+    const prev = slabMap.get(item.gstRate) ?? new Decimal(0);
+    slabMap.set(item.gstRate, prev.plus(amount));
+  }
+
+  let totalTax = new Decimal(0);
+  for (const [gstRate, taxable] of slabMap.entries()) {
+    if (gstRate <= 0) continue;
+    const halfRate = new Decimal(gstRate).div(2);
+    const halfTax = taxable.mul(halfRate).div(100).toDecimalPlaces(2);
+    totalTax = totalTax.plus(halfTax).plus(halfTax);
+  }
+
+  const grossTotal = subtotal.plus(totalTax);
+  const grandTotal = grossTotal.toDecimalPlaces(0, Decimal.ROUND_HALF_UP);
+  return {
+    grandTotal: Number(grandTotal.toFixed(0)),
+    gross: Number(grossTotal.toFixed(2)),
+  };
+}
+
+function resolveSafeDayWeights(
+  weights: Record<Weekday, number>
+): { safeWeights: Record<Weekday, number>; weightSum: number } {
+  const totalWeight = WEEKDAYS.reduce(
+    (s, wd) => s + Math.max(0, weights[wd] ?? 0),
+    0
+  );
+  const safeWeights = totalWeight > 0 ? weights : EQUAL_WEEKDAY_WEIGHTS;
+  const weightSum = WEEKDAYS.reduce((s, wd) => s + safeWeights[wd], 0);
+  return { safeWeights, weightSum };
+}
+
+function getGovtItemIds(items: MdmItem[]): string[] {
+  const govtItemIds = items
+    .filter((item) => item.isGovtSupplied)
+    .map((item) => item.id);
+  return govtItemIds.length > 0 ? govtItemIds : ["i-rice"];
+}
+
+function buildCanonicalEval(
+  counts: WeekdayAttendanceMap,
+  norms: MenuNormRule[],
+  items: MdmItem[],
+  lineOpts: BillLineOptions
+) {
+  const lines = calculateLinesFromWeekdayAttendance(
+    counts,
+    norms,
+    items,
+    lineOpts
+  );
+  const summary = calculateInvoiceSummary(lines);
+  const gross = Number(
+    new Decimal(summary.subtotal).plus(summary.totalTax).toFixed(2)
+  );
+  return { lines, summary, gross };
+}
+
 /**
  * Case 2 Reverse Engine:
  * Given a government-sanctioned amount (INR), computes balanced integer Mon-Sat attendance
@@ -590,28 +819,15 @@ export function solveAttendanceForBudget(
     1,
     Math.max(0, Number.isFinite(input.share1To5) ? input.share1To5 : 0.5)
   );
-  const lineOpts = {
+  const lineOpts: BillLineOptions = {
     customRates: input.customRates,
     includeGovtSupplied: input.includeGovtSupplied,
-  };
-
-  const evaluate = (counts: WeekdayAttendanceMap) => {
-    const lines = calculateLinesFromWeekdayAttendance(
-      counts,
-      input.norms,
-      input.items,
-      lineOpts
-    );
-    const summary = calculateInvoiceSummary(lines);
-    const gross = Number(
-      new Decimal(summary.subtotal).plus(summary.totalTax).toFixed(2)
-    );
-    return { lines, summary, gross };
+    excludedItemIds: input.excludedItemIds,
   };
 
   if (roundedTarget === 0) {
     const counts = emptyWeekdayCounts();
-    const res = evaluate(counts);
+    const res = buildCanonicalEval(counts, input.norms, input.items, lineOpts);
     return {
       targetAmount: safeTarget,
       roundedTarget,
@@ -626,13 +842,8 @@ export function solveAttendanceForBudget(
     };
   }
 
-  const weights = input.dayWeights;
-  const totalWeight = WEEKDAYS.reduce(
-    (s, wd) => s + Math.max(0, weights[wd] ?? 0),
-    0
-  );
-  const safeWeights = totalWeight > 0 ? weights : EQUAL_WEEKDAY_WEIGHTS;
-  const weightSum = WEEKDAYS.reduce((s, wd) => s + safeWeights[wd], 0);
+  const compiled = compileNormItems(input.norms, input.items, lineOpts);
+  const { safeWeights, weightSum } = resolveSafeDayWeights(input.dayWeights);
 
   // Dynamically probe per-student cost under the active norms and rates
   const probe15 = emptyWeekdayCounts();
@@ -643,13 +854,15 @@ export function solveAttendanceForBudget(
     probe68[wd] = { c15: 0, c68: w };
   }
   const probeDenom = weightSum * 100;
-  const unitCost15 = probeDenom > 0 ? evaluate(probe15).gross / probeDenom : 0;
-  const unitCost68 = probeDenom > 0 ? evaluate(probe68).gross / probeDenom : 0;
+  const unitCost15 =
+    probeDenom > 0 ? evaluateFastTotals(compiled, probe15).gross / probeDenom : 0;
+  const unitCost68 =
+    probeDenom > 0 ? evaluateFastTotals(compiled, probe68).gross / probeDenom : 0;
   const blendedCost = share15 * unitCost15 + (1 - share15) * unitCost68;
 
   if (blendedCost <= 0) {
     const counts = emptyWeekdayCounts();
-    const res = evaluate(counts);
+    const res = buildCanonicalEval(counts, input.norms, input.items, lineOpts);
     return {
       targetAmount: safeTarget,
       roundedTarget,
@@ -674,9 +887,9 @@ export function solveAttendanceForBudget(
 
   const score = (
     c: WeekdayAttendanceMap,
-    evalRes: ReturnType<typeof evaluate>
+    evalRes: { grandTotal: number; gross: number }
   ): number => {
-    const grandDiff = Math.abs(evalRes.summary.grandTotal - roundedTarget);
+    const grandDiff = Math.abs(evalRes.grandTotal - roundedTarget);
     const grossDiff = Math.abs(evalRes.gross - safeTarget);
     let dev = 0;
     for (const wd of WEEKDAYS) {
@@ -687,7 +900,7 @@ export function solveAttendanceForBudget(
     return grandDiff * 100000 + grossDiff * 100 + dev * 0.01;
   };
 
-  let cur = evaluate(counts);
+  let cur = evaluateFastTotals(compiled, counts);
   let curScore = score(counts, cur);
   const allow15 = share15 > 0 && unitCost15 > 0;
   const allow68 = share15 < 1 && unitCost68 > 0;
@@ -699,15 +912,14 @@ export function solveAttendanceForBudget(
   for (let iter = 0; iter < 400; iter++) {
     let bestApply: (() => void) | null = null;
     let bestScore = curScore;
-    const gap = Math.abs(cur.summary.grandTotal - roundedTarget);
+    const gap = Math.abs(cur.grandTotal - roundedTarget);
 
     // Coarse proportional step across all weekdays when far from target
     if (gap > 150) {
-      const deltaEach = Math.max(
-        1,
-        Math.round((roundedTarget - cur.summary.grandTotal) / (blendedCost * 6))
+      const rawDelta = Math.round(
+        (roundedTarget - cur.grandTotal) / (blendedCost * 6)
       );
-      const tryMultipliers = [deltaEach, Math.round(deltaEach / 2), 5, -5];
+      const tryMultipliers = [rawDelta, Math.round(rawDelta / 2), 5, -5];
       for (const m of tryMultipliers) {
         if (m === 0) continue;
         let valid = true;
@@ -725,7 +937,7 @@ export function solveAttendanceForBudget(
           if (allow15) counts[wd].c15 += Math.round(m * share15);
           if (allow68) counts[wd].c68 += Math.round(m * (1 - share15));
         }
-        const r = evaluate(counts);
+        const r = evaluateFastTotals(compiled, counts);
         const s = score(counts, r);
         if (s < bestScore) {
           bestScore = s;
@@ -757,7 +969,7 @@ export function solveAttendanceForBudget(
         for (const d of stepCandidates) {
           if (counts[wd][cls] + d < 0) continue;
           counts[wd][cls] += d;
-          const r = evaluate(counts);
+          const r = evaluateFastTotals(compiled, counts);
           const s = score(counts, r);
           if (s < bestScore) {
             bestScore = s;
@@ -779,7 +991,7 @@ export function solveAttendanceForBudget(
             if (counts[wd1][cls] < 1) continue;
             counts[wd1][cls] -= 1;
             counts[wd2][cls] += 1;
-            const r = evaluate(counts);
+            const r = evaluateFastTotals(compiled, counts);
             const s = score(counts, r);
             if (s < bestScore) {
               bestScore = s;
@@ -797,24 +1009,22 @@ export function solveAttendanceForBudget(
 
     if (!bestApply) break;
     bestApply();
-    cur = evaluate(counts);
+    cur = evaluateFastTotals(compiled, counts);
     curScore = bestScore;
     if (
-      cur.summary.grandTotal === roundedTarget &&
+      cur.grandTotal === roundedTarget &&
       Math.abs(cur.gross - safeTarget) < 0.15
     ) {
       break;
     }
   }
 
+  const finalEval = buildCanonicalEval(counts, input.norms, input.items, lineOpts);
   const { total1To5, total6To8 } = sumWeekdayAttendance(counts);
-  const govtItemIds = input.items
-    .filter((item) => item.isGovtSupplied)
-    .map((item) => item.id);
   const riceQtyKg = calculateRiceQtyKg(
     counts,
     input.norms,
-    govtItemIds.length > 0 ? govtItemIds : "i-rice"
+    getGovtItemIds(input.items)
   );
 
   return {
@@ -823,12 +1033,347 @@ export function solveAttendanceForBudget(
     weekdayCounts: counts,
     total1To5,
     total6To8,
-    lines: cur.lines,
-    summary: cur.summary,
+    lines: finalEval.lines,
+    summary: finalEval.summary,
     riceQtyKg,
     remainingBalance: Number(
-      (roundedTarget - cur.summary.grandTotal).toFixed(2)
+      (roundedTarget - finalEval.summary.grandTotal).toFixed(2)
     ),
-    exactDelta: Number((safeTarget - cur.gross).toFixed(2)),
+    exactDelta: Number((safeTarget - finalEval.gross).toFixed(2)),
+  };
+}
+
+function buildClassBreakdown(
+  counts: WeekdayAttendanceMap,
+  keepClass: "15" | "68",
+  targetBudget: number,
+  norms: MenuNormRule[],
+  items: MdmItem[],
+  lineOpts: BillLineOptions
+): ClassBudgetBreakdown {
+  const masked = maskWeekdayCounts(counts, keepClass);
+  const roundedTarget = Math.round(targetBudget);
+  const ev = buildCanonicalEval(masked, norms, items, lineOpts);
+  const sums = sumWeekdayAttendance(masked);
+  const riceQtyKg = calculateRiceQtyKg(masked, norms, getGovtItemIds(items));
+
+  return {
+    targetBudget,
+    roundedTarget,
+    totalStudents: keepClass === "15" ? sums.total1To5 : sums.total6To8,
+    lines: ev.lines,
+    summary: ev.summary,
+    riceQtyKg,
+    remainingBalance: Number(
+      ((roundedTarget === 0 ? targetBudget : roundedTarget) - ev.summary.grandTotal).toFixed(2)
+    ),
+    exactDelta: Number((targetBudget - ev.gross).toFixed(2)),
+  };
+}
+
+/**
+ * Separate-Budgets Reverse Engine:
+ * Solves for both:
+ *  - Independent Class 1-5 only and Class 6-8 only bills (for 2 separate invoices)
+ *  - A joint Combined Bill where Class 1-5 meets budget1To5, Class 6-8 meets budget6To8,
+ *    and the combined Tax Invoice total meets budget1To5 + budget6To8 with Rs 0 left.
+ */
+export function solveAttendanceForSeparateBudgets(
+  input: SeparateBudgetDistributionInput
+): SeparateBudgetDistributionResult {
+  const safeB15 = Math.max(
+    0,
+    Number.isFinite(input.budget1To5) ? input.budget1To5 : 0
+  );
+  const safeB68 = Math.max(
+    0,
+    Number.isFinite(input.budget6To8) ? input.budget6To8 : 0
+  );
+  const lineOpts: BillLineOptions = {
+    customRates: input.customRates,
+    includeGovtSupplied: input.includeGovtSupplied,
+    excludedItemIds: input.excludedItemIds,
+  };
+
+  const class1To5Only = solveAttendanceForBudget({
+    targetAmount: safeB15,
+    share1To5: 1,
+    dayWeights: input.dayWeights,
+    norms: input.norms,
+    items: input.items,
+    customRates: input.customRates,
+    includeGovtSupplied: input.includeGovtSupplied,
+    excludedItemIds: input.excludedItemIds,
+  });
+
+  const class6To8Only = solveAttendanceForBudget({
+    targetAmount: safeB68,
+    share1To5: 0,
+    dayWeights: input.dayWeights,
+    norms: input.norms,
+    items: input.items,
+    customRates: input.customRates,
+    includeGovtSupplied: input.includeGovtSupplied,
+    excludedItemIds: input.excludedItemIds,
+  });
+
+  const safeTotal = safeB15 + safeB68;
+  const rounded15 = Math.round(safeB15);
+  const rounded68 = Math.round(safeB68);
+  const roundedTotal = Math.round(safeTotal);
+
+  const counts = emptyWeekdayCounts();
+  for (const wd of WEEKDAYS) {
+    counts[wd] = {
+      c15: rounded15 > 0 ? class1To5Only.weekdayCounts[wd].c15 : 0,
+      c68: rounded68 > 0 ? class6To8Only.weekdayCounts[wd].c68 : 0,
+    };
+  }
+
+  if (rounded15 > 0 && rounded68 > 0) {
+    const compiled = compileNormItems(input.norms, input.items, lineOpts);
+    const baseCounts = cloneWeekdayCounts(counts);
+
+    let evComb = evaluateFastTotals(compiled, counts, "BOTH");
+    let ev15 = evaluateFastTotals(compiled, counts, "15");
+    let ev68 = evaluateFastTotals(compiled, counts, "68");
+
+    // Only refine if combined or either class misses target or exceeds 0.15 precision
+    const isOptimal = () =>
+      evComb.grandTotal === roundedTotal &&
+      ev15.grandTotal === rounded15 &&
+      ev68.grandTotal === rounded68 &&
+      Math.abs(evComb.gross - safeTotal) < 0.15 &&
+      Math.abs(ev15.gross - safeB15) < 0.15 &&
+      Math.abs(ev68.gross - safeB68) < 0.15;
+
+    const jointScore = (
+      c: WeekdayAttendanceMap,
+      comb: { grandTotal: number; gross: number },
+      r15: { grandTotal: number; gross: number },
+      r68: { grandTotal: number; gross: number }
+    ): number => {
+      const grandPenalty =
+        Math.abs(comb.grandTotal - roundedTotal) +
+        Math.abs(r15.grandTotal - rounded15) +
+        Math.abs(r68.grandTotal - rounded68);
+      const grossPenalty =
+        Math.abs(comb.gross - safeTotal) * 1_000 +
+        Math.abs(r15.gross - safeB15) * 150 +
+        Math.abs(r68.gross - safeB68) * 150;
+      let dev = 0;
+      for (const wd of WEEKDAYS) {
+        dev +=
+          Math.abs(c[wd].c15 - baseCounts[wd].c15) +
+          Math.abs(c[wd].c68 - baseCounts[wd].c68);
+      }
+      return grandPenalty * 100_000_000 + grossPenalty + dev * 0.01;
+    };
+
+    let curScore = jointScore(counts, evComb, ev15, ev68);
+
+    const activeJointClasses: ("c15" | "c68")[] = [
+      ...(ev15.gross > 0 || rounded15 > 0 ? (["c15"] as const) : []),
+      ...(ev68.gross > 0 || rounded68 > 0 ? (["c68"] as const) : []),
+    ];
+
+    for (let iter = 0; iter < 120 && !isOptimal(); iter++) {
+      let bestApply: (() => void) | null = null;
+      let bestScore = curScore;
+
+      const combGap = Math.abs(evComb.grandTotal - roundedTotal);
+      const stepCandidates =
+        combGap > 20 ? [5, -5, 2, -2, 1, -1] : [2, -2, 1, -1];
+
+      for (const cls of activeJointClasses) {
+        // Single-cell adjustments
+        for (const wd of WEEKDAYS) {
+          for (const d of stepCandidates) {
+            if (counts[wd][cls] + d < 0) continue;
+            counts[wd][cls] += d;
+            const rComb = evaluateFastTotals(compiled, counts, "BOTH");
+            const r15 =
+              cls === "c15" ? evaluateFastTotals(compiled, counts, "15") : ev15;
+            const r68 =
+              cls === "c68" ? evaluateFastTotals(compiled, counts, "68") : ev68;
+            const s = jointScore(counts, rComb, r15, r68);
+            if (s < bestScore) {
+              bestScore = s;
+              bestApply = () => {
+                counts[wd][cls] += d;
+              };
+            }
+            counts[wd][cls] -= d;
+          }
+        }
+
+        // Same-class weekday swaps (-1 / +1)
+        for (const wd1 of WEEKDAYS) {
+          if (counts[wd1][cls] < 1) continue;
+          for (const wd2 of WEEKDAYS) {
+            if (wd1 === wd2) continue;
+            counts[wd1][cls] -= 1;
+            counts[wd2][cls] += 1;
+            const rComb = evaluateFastTotals(compiled, counts, "BOTH");
+            const r15 =
+              cls === "c15" ? evaluateFastTotals(compiled, counts, "15") : ev15;
+            const r68 =
+              cls === "c68" ? evaluateFastTotals(compiled, counts, "68") : ev68;
+            const s = jointScore(counts, rComb, r15, r68);
+            if (s < bestScore) {
+              bestScore = s;
+              bestApply = () => {
+                counts[wd1][cls] -= 1;
+                counts[wd2][cls] += 1;
+              };
+            }
+            counts[wd1][cls] += 1;
+            counts[wd2][cls] -= 1;
+          }
+        }
+      }
+
+      // Paired cross-class fallback if any grandTotal target is still non-zero and single moves stalled
+      if (
+        !bestApply &&
+        (evComb.grandTotal !== roundedTotal ||
+          ev15.grandTotal !== rounded15 ||
+          ev68.grandTotal !== rounded68)
+      ) {
+        type SingleMove = { apply: () => void; revert: () => void; localErr: number };
+        const collectMoves = (
+          cls: "c15" | "c68",
+          targetRound: number,
+          targetExact: number
+        ): SingleMove[] => {
+          const scope = cls === "c15" ? "15" : "68";
+          const moves: SingleMove[] = [];
+          for (const wd of WEEKDAYS) {
+            for (const d of [1, -1]) {
+              if (counts[wd][cls] + d < 0) continue;
+              counts[wd][cls] += d;
+              const ev = evaluateFastTotals(compiled, counts, scope);
+              const err =
+                Math.abs(ev.grandTotal - targetRound) * 1000 +
+                Math.abs(ev.gross - targetExact);
+              counts[wd][cls] -= d;
+              moves.push({
+                apply: () => {
+                  counts[wd][cls] += d;
+                },
+                revert: () => {
+                  counts[wd][cls] -= d;
+                },
+                localErr: err,
+              });
+            }
+          }
+          for (const wd1 of WEEKDAYS) {
+            if (counts[wd1][cls] < 1) continue;
+            for (const wd2 of WEEKDAYS) {
+              if (wd1 === wd2) continue;
+              counts[wd1][cls] -= 1;
+              counts[wd2][cls] += 1;
+              const ev = evaluateFastTotals(compiled, counts, scope);
+              const err =
+                Math.abs(ev.grandTotal - targetRound) * 1000 +
+                Math.abs(ev.gross - targetExact);
+              counts[wd1][cls] += 1;
+              counts[wd2][cls] -= 1;
+              moves.push({
+                apply: () => {
+                  counts[wd1][cls] -= 1;
+                  counts[wd2][cls] += 1;
+                },
+                revert: () => {
+                  counts[wd1][cls] += 1;
+                  counts[wd2][cls] -= 1;
+                },
+                localErr: err,
+              });
+            }
+          }
+          moves.sort((a, b) => a.localErr - b.localErr);
+          return moves.slice(0, 8);
+        };
+
+        const moves15 = collectMoves("c15", rounded15, safeB15);
+        const moves68 = collectMoves("c68", rounded68, safeB68);
+        for (const m15 of moves15) {
+          m15.apply();
+          for (const m68 of moves68) {
+            m68.apply();
+            const rComb = evaluateFastTotals(compiled, counts, "BOTH");
+            const r15 = evaluateFastTotals(compiled, counts, "15");
+            const r68 = evaluateFastTotals(compiled, counts, "68");
+            const s = jointScore(counts, rComb, r15, r68);
+            if (s < bestScore) {
+              bestScore = s;
+              bestApply = () => {
+                m15.apply();
+                m68.apply();
+              };
+            }
+            m68.revert();
+          }
+          m15.revert();
+        }
+      }
+
+      if (!bestApply) break;
+      bestApply();
+      evComb = evaluateFastTotals(compiled, counts, "BOTH");
+      ev15 = evaluateFastTotals(compiled, counts, "15");
+      ev68 = evaluateFastTotals(compiled, counts, "68");
+      curScore = bestScore;
+    }
+  }
+
+  const finalComb = buildCanonicalEval(counts, input.norms, input.items, lineOpts);
+  const { total1To5, total6To8 } = sumWeekdayAttendance(counts);
+  const riceQtyKg = calculateRiceQtyKg(
+    counts,
+    input.norms,
+    getGovtItemIds(input.items)
+  );
+  const class1To5 = buildClassBreakdown(
+    counts,
+    "15",
+    safeB15,
+    input.norms,
+    input.items,
+    lineOpts
+  );
+  const class6To8 = buildClassBreakdown(
+    counts,
+    "68",
+    safeB68,
+    input.norms,
+    input.items,
+    lineOpts
+  );
+
+  return {
+    class1To5Only,
+    class6To8Only,
+    combined: {
+      targetTotalBudget: safeTotal,
+      roundedTargetTotal: roundedTotal,
+      weekdayCounts: counts,
+      total1To5,
+      total6To8,
+      lines: finalComb.lines,
+      summary: finalComb.summary,
+      riceQtyKg,
+      remainingBalance: Number(
+        (
+          (roundedTotal === 0 ? safeTotal : roundedTotal) -
+          finalComb.summary.grandTotal
+        ).toFixed(2)
+      ),
+      exactDelta: Number((safeTotal - finalComb.gross).toFixed(2)),
+      class1To5,
+      class6To8,
+    },
   };
 }

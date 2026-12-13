@@ -51,8 +51,8 @@ export function QuickGuideModal({ open, onClose }: QuickGuideModalProps) {
       color: "bg-sky-50 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300",
       title: tb("Create Monthly Bill", "महीने का नया बिल बनाएं"),
       desc: t(
-        "Pick School & Month, then enter student meals OR enter sanctioned Govt. Fund (₹) for an exact ₹0 balance bill.",
-        "विद्यालय और महीना चुनें, फिर बच्चों की कुल हाजिरी डालें या सरकारी फंड (₹) डालकर ₹0 बैलेंस वाला बिल बनाएं।"
+        "Pick School & Month, then enter student meals OR enter sanctioned Govt. Fund (₹) — single or separate 1–5 & 6–8 budgets — for an exact ₹0 balance bill.",
+        "विद्यालय और महीना चुनें, फिर बच्चों की कुल हाजिरी डालें या सरकारी फंड (₹) — एक साथ या 1–5 व 6–8 अलग-अलग — डालकर ₹0 बैलेंस वाला बिल बनाएं।"
       ),
       href: "/attendance",
       cta: t("New Bill", "नया बिल बनाएं"),
